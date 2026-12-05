@@ -384,9 +384,9 @@ class MigrationJobSpawner
      */
     protected function sourceColumns(string $table): array
     {
-        return $this->rememberSchema($table, 'columns', fn (): array => DB::connection($this->conn)
-            ->getSchemaBuilder()
-            ->getColumns($table));
+        return $this->rememberSchema($table, 'columns', fn (): array => $this->identifiers()->splitsQualifiedNames()
+            ? DB::connection($this->conn)->getSchemaBuilder()->getColumns($table)
+            : $this->readLiteralSchema($table, 'columns'));
     }
 
     /**
@@ -396,9 +396,42 @@ class MigrationJobSpawner
      */
     protected function sourceIndexes(string $table): array
     {
-        return $this->rememberSchema($table, 'indexes', fn (): array => DB::connection($this->conn)
-            ->getSchemaBuilder()
-            ->getIndexes($table));
+        return $this->rememberSchema($table, 'indexes', fn (): array => $this->identifiers()->splitsQualifiedNames()
+            ? DB::connection($this->conn)->getSchemaBuilder()->getIndexes($table)
+            : $this->readLiteralSchema($table, 'indexes'));
+    }
+
+    /**
+     * Read columns or indexes on a driver where a dot is part of the table
+     * name (MySQL, MariaDB), looking the whole name up in the connection's
+     * own database.
+     *
+     * From Laravel 12 the schema builder splits every name on its dot, on
+     * these drivers too, so a legacy table literally named LEGACY.USERS was
+     * looked up as table USERS in database LEGACY and came back empty. The
+     * grammar's compile methods take the database and table as separate
+     * arguments on Laravel 11, 12 and 13 alike, so calling them directly
+     * keeps the name whole on every supported version.
+     *
+     * @param  'columns'|'indexes'  $kind
+     * @return array<int, array<string, mixed>>
+     */
+    protected function readLiteralSchema(string $table, string $kind): array
+    {
+        $connection = DB::connection($this->conn);
+
+        // Resolving the builder also installs the default schema grammar,
+        // which a connection does not have until something asks for it.
+        $connection->getSchemaBuilder();
+
+        $grammar = $connection->getSchemaGrammar();
+        $database = $connection->getDatabaseName();
+        $table = $connection->getTablePrefix().$table;
+        $processor = $connection->getPostProcessor();
+
+        return $kind === 'columns'
+            ? $processor->processColumns($connection->selectFromWriteConnection($grammar->compileColumns($database, $table)))
+            : $processor->processIndexes($connection->selectFromWriteConnection($grammar->compileIndexes($database, $table)));
     }
 
     /**

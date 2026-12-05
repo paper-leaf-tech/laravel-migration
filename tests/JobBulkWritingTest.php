@@ -74,7 +74,13 @@ class JobBulkWritingTest extends TestCase
         $this->spawn()->handle();
 
         $this->assertSame(120, DB::connection('testing')->table('users')->count());
-        $this->assertFalse(Schema::connection('migration')->hasTable('users'));
+        $this->assertSame(120, DB::connection('migration')->table('USERS')->count());
+
+        // Compared case-exactly. Before Laravel 11.27 hasTable() ignored case,
+        // so the source's own USERS table would answer for users.
+        $this->assertFalse(
+            DB::connection('migration')->table('sqlite_master')->where('type', 'table')->where('name', 'users')->exists()
+        );
     }
 
     private function spawn(): MigrationJobSpawner

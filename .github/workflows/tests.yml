@@ -7,14 +7,6 @@ on:
 permissions:
   contents: read
 
-env:
-  # Every Laravel 11 release, and the oldest releases the prefer-lowest leg
-  # installs, carry Packagist security advisories, and Composer 2.9+ refuses
-  # to install those by default. These legs test compatibility; nothing they
-  # install ships, since the package commits no lock file.
-  COMPOSER_NO_BLOCKING: 1
-  COMPOSER_NO_SECURITY_BLOCKING: 1
-
 jobs:
   tests:
     name: PHP ${{ matrix.php }}, Laravel ${{ matrix.laravel }}${{ matrix.stability == 'prefer-lowest' && ' (lowest)' || '' }}
@@ -55,8 +47,14 @@ jobs:
 
       # Pinned with --with rather than `composer require`, which would rewrite
       # composer.json's illuminate constraint and fail PackageManifestTest.
+      # Laravel 11 is past security support and every 11.x release carries a
+      # Packagist security advisory, which Composer 2.9+ refuses to install by
+      # default. Blocking is lifted for those legs only, to test that the
+      # package still works there; the Laravel 12 and 13 legs keep it.
       - name: Install dependencies
         env:
+          COMPOSER_NO_BLOCKING: ${{ matrix.laravel == '11' && '1' || '0' }}
+          COMPOSER_NO_SECURITY_BLOCKING: ${{ matrix.laravel == '11' && '1' || '0' }}
           LARAVEL: ${{ matrix.laravel }}
           TESTBENCH: ${{ matrix.testbench }}
           LOWEST: ${{ matrix.stability == 'prefer-lowest' && '--prefer-lowest' || '' }}

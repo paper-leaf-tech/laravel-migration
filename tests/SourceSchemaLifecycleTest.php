@@ -98,8 +98,13 @@ class SourceSchemaLifecycleTest extends TestCase
 
         $this->assertNull($this->property($this->spawner('USERS'), 'keyColumn'));
 
-        Schema::connection('migration')->table('USERS', function ($table) {
-            $table->primary('ID');
+        // Recreated rather than altered: adding a primary key to an existing
+        // SQLite table needs the table-rebuilding alter support that early
+        // Laravel 11 releases lack, which would leave the key unadded.
+        Schema::connection('migration')->drop('USERS');
+        Schema::connection('migration')->create('USERS', function ($table) {
+            $table->integer('ID')->primary();
+            $table->string('FNAME');
         });
 
         $this->assertSame('ID', $this->property($this->spawner('USERS'), 'keyColumn'));
