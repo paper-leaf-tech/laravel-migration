@@ -254,12 +254,13 @@ the wrong columns silently.
 
 Each source table is split into chunk jobs by **primary key range** (keyset chunking) rather than by `LIMIT`/`OFFSET`. Every chunk query carries an explicit `ORDER BY`, so a source row lands in exactly one chunk — no duplicates, no silent omissions — and the migration avoids the `OFFSET` scan that makes deep chunks progressively slower.
 
-Keyset chunking engages when both hold:
+Keyset chunking engages when all of these hold:
 
 - The source table has a **single-column integer primary key**. Boundary values are inlined into the chunk SQL rather than bound, so the integer restriction is what makes the query safe to build.
 - The source engine supports window functions — **MySQL 8.0+, MariaDB 10.2+, SQLite 3.25+, PostgreSQL or SQL Server**. A third-party driver not in that list falls back to offset chunking rather than risk boundary SQL it may not accept.
+- No configured join has a `type` starting with `right` or `full`. Those joins return right-side rows that match no base row, whose base key is `NULL`; a key range never matches `NULL`, so keyset chunks would skip them.
 
-Otherwise the package falls back to offset chunking with an `ORDER BY` over the primary key, which is still deterministic. A table with **no primary key** uses its narrowest unique index whose columns are all `NOT NULL` as the key instead (the fewest columns wins, the first on a tie), and logs a warning naming the index. A PostgreSQL partial unique index is reported like a full one, so one that covers only some rows can be picked although it is not a true key. A table with neither a primary key nor such an index cannot be split without rows being processed twice or skipped, so it runs as **one chunk job** and the command warns about it, in a normal run and in `--dry-run`. A large table run that way can outlast the worker timeout and the connection's `retry_after`; add a primary key or unique index to the source table to split it.
+Otherwise the package falls back to offset chunking with an `ORDER BY` over the base key followed by the primary key of each joined table, in join order, so rows that share a base key through a one-to-many join are ordered the same way by every chunk query. A joined table with no primary key adds nothing to that order and the command logs a warning: its rows that share a base key can still be processed twice or skipped. A table with **no primary key** uses its narrowest unique index whose columns are all `NOT NULL` as the key instead (the fewest columns wins, the first on a tie), and logs a warning naming the index. A PostgreSQL partial unique index is reported like a full one, so one that covers only some rows can be picked although it is not a true key. A table with neither a primary key nor such an index cannot be split without rows being processed twice or skipped, so it runs as **one chunk job** and the command warns about it, in a normal run and in `--dry-run`. A large table run that way can outlast the worker timeout and the connection's `retry_after`; add a primary key or unique index to the source table to split it.
 
 Two things worth knowing:
 

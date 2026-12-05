@@ -423,11 +423,19 @@ class MigrationJobSpawner
 
     /**
      * Resolve the column to chunk on. Keyset chunking only engages for a
-     * single column integer primary key on an engine with window functions.
+     * single column integer primary key on an engine with window functions,
+     * and never with a right or full join: those return right-side rows that
+     * match no base row, whose base key is NULL. `key >= lower` is never true
+     * for NULL, so keyset chunks would skip them, and the boundary query
+     * would count the NULL as a key. The offset fallback reads them.
      */
     protected function resolveKeyColumn(): ?string
     {
         if (count($this->primaryKeyColumns) !== 1) {
+            return null;
+        }
+
+        if ($this->hasRightOrFullJoin()) {
             return null;
         }
 
@@ -441,6 +449,20 @@ class MigrationJobSpawner
             ->firstWhere('name', $column)['type_name'] ?? null;
 
         return in_array($type, self::INTEGER_TYPES, true) ? $column : null;
+    }
+
+    /**
+     * Whether any configured join keeps unmatched right-side rows. The type is
+     * matched on its prefix so `right outer` and `full outer` count too, and
+     * defaults to inner as applyConstraints() does.
+     */
+    protected function hasRightOrFullJoin(): bool
+    {
+        return collect($this->joins)->contains(function (array $join): bool {
+            $type = strtolower(trim($join['type'] ?? 'inner'));
+
+            return str_starts_with($type, 'right') || str_starts_with($type, 'full');
+        });
     }
 
     /**
@@ -684,15 +706,49 @@ class MigrationJobSpawner
         return SourceIdentifiers::for($this->conn);
     }
 
+    /**
+     * The offset fallback's ORDER BY: the base key, then each joined table's
+     * primary key in join order.
+     *
+     * With a one-to-many join, the joined rows that share a base key have no
+     * fixed order unless the joined table's key breaks the tie, so separate
+     * OFFSET queries could split them differently across a chunk boundary and
+     * repeat or drop rows. Only a joined table's primary index is used, not
+     * the unique-index fallback of the base table; one without a primary key
+     * adds nothing and is warned about. Read here, not in the constructor, so
+     * a keyset run never inspects the joined tables' indexes.
+     *
+     * Null when the base table has no key, since that run is one unordered
+     * chunk.
+     */
     protected function getFallbackOrderBy(): ?string
     {
         if ($this->primaryKeyColumns === []) {
             return null;
         }
 
-        return collect($this->primaryKeyColumns)
-            ->map(fn (string $column): string => $this->qualifyKeyColumn($column).' asc')
-            ->implode(', ');
+        $columns = collect($this->primaryKeyColumns)
+            ->map(fn (string $column): string => $this->qualifyKeyColumn($column));
+
+        foreach (array_unique(array_column($this->joins, 'table')) as $joinTable) {
+            $primary = collect($this->sourceIndexes($joinTable))
+                ->first(fn (array $index): bool => ($index['primary'] ?? false) === true);
+
+            if ($primary === null) {
+                $this->warn(sprintf(
+                    'joined table "%s" has no primary key, so rows from it that share a base key are not ordered deterministically and may be processed twice or skipped',
+                    $joinTable
+                ));
+
+                continue;
+            }
+
+            foreach ($primary['columns'] as $column) {
+                $columns->push($this->qualifyColumn($joinTable, $column));
+            }
+        }
+
+        return $columns->map(fn (string $column): string => $column.' asc')->implode(', ');
     }
 
     /**

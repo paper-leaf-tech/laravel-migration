@@ -12,6 +12,7 @@ All notable changes to `laravel-migration` will be documented in this file
 ### Fixed
 
 - **A table with no primary key is no longer chunked without an order.** When it has a unique index whose columns are all `NOT NULL`, the narrowest such index is used as the key, exactly as a primary key would be (the first on a tie), and a warning names it. A PostgreSQL partial unique index is reported like a full one, so one that covers only some rows can be picked although it is not a true key. Otherwise the table runs as one job; see the breaking changes.
+- **Joined rows are now chunked in a total order, and right and full joins are no longer chunked by key range.** The offset fallback ordered by the base key only, so with a one-to-many join the joined rows that share a base key could be split differently by separate `OFFSET` queries, repeating or dropping rows; it now also orders by each joined table's primary key, in join order. A joined table with no primary key is warned about, because its rows that share a base key can still repeat or drop. A `right` or `full` join (including `right outer` and `full outer`) now uses the offset fallback: its unmatched right-side rows have a `NULL` base key, which keyset chunking skipped.
 
 ## 3.0.0
 
