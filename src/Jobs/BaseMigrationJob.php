@@ -42,10 +42,12 @@ class BaseMigrationJob implements ShouldQueue
     /**
      * Whether handle() runs the whole chunk in one transaction.
      *
-     * BulkWriter is insert-only, so a chunk that fails partway and is retried,
-     * or that outlives the queue's retry_after and is picked up by a second
-     * worker, would write its already-written rows again. The transaction
-     * makes a failed chunk leave nothing behind.
+     * BulkWriter is insert-only, so a chunk that fails partway and is retried
+     * would write its already-written rows again. The transaction makes a
+     * failed or killed attempt leave nothing behind, so the retry starts
+     * clean. It does not cover a second worker picking the chunk up while the
+     * first is still running past the queue's retry_after: both attempts then
+     * run to completion and commit, and the rows are written twice.
      *
      * It covers writes on the connection this job's writer targets, and
      * nothing else: writes on other connections, and side effects such as

@@ -4,6 +4,7 @@ namespace PaperleafTech\LaravelMigration\Tests;
 
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
+use PaperleafTech\LaravelMigration\Tests\Fixtures\FailingRowJob;
 use PaperleafTech\LaravelMigration\Tests\Fixtures\FailingWriteJob;
 
 class JobAtomicityTest extends TestCase
@@ -64,5 +65,26 @@ class JobAtomicityTest extends TestCase
         }
 
         $this->assertSame(0, DB::connection('migration')->table('users')->count());
+    }
+
+    public function test_a_chunk_read_from_the_source_rolls_back_when_it_fails_midway(): void
+    {
+        Schema::connection('migration')->create('LEGACY', function ($table) {
+            $table->integer('ID')->primary();
+        });
+        DB::connection('migration')->table('LEGACY')->insert([['ID' => 1], ['ID' => 2], ['ID' => 3]]);
+
+        $job = (new FailingRowJob)
+            ->setConnection('migration')
+            ->setTable('LEGACY')
+            ->setQuery('select * from LEGACY order by ID');
+
+        try {
+            $job->handle();
+            $this->fail('The failure must propagate.');
+        } catch (\RuntimeException) {
+        }
+
+        $this->assertSame(0, DB::connection('testing')->table('users')->count());
     }
 }
