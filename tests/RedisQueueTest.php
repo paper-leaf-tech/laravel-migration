@@ -42,12 +42,18 @@ class RedisQueueTest extends TestCase
 
         $client = getenv('REDIS_CLIENT') ?: (extension_loaded('redis') ? 'phpredis' : 'predis');
 
+        // Compared against false and '' rather than tested for truthiness:
+        // "0" is falsy in PHP, so `?: 5` would turn an explicit database 0
+        // into 5 and flush an index nobody named.
+        $db = getenv('MIGRATION_TEST_REDIS_DATABASE');
+        $db = ($db === false || $db === '') ? 5 : (int) $db;
+
         config([
             'database.redis.client' => $client,
             'database.redis.'.self::REDIS_CONNECTION => [
                 'host' => $host,
                 'port' => (int) $port,
-                'database' => (int) (getenv('MIGRATION_TEST_REDIS_DATABASE') ?: 5),
+                'database' => $db,
             ],
             'queue.connections.'.self::QUEUE_CONNECTION => [
                 'driver' => 'redis',

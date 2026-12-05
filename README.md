@@ -330,7 +330,7 @@ Three further test classes run against real servers. Each is skipped unless its 
 | --- | --- | --- |
 | `PostgresSourceTest` | `MIGRATION_TEST_PGSQL_URL`, `MIGRATION_TEST_PGSQL_TABLE` | Reads one existing table. The session is read-only and nothing is created. |
 | `MySqlSourceTest` | `MIGRATION_TEST_MYSQL_URL` | MySQL or MariaDB. Creates and drops its own `lm_it_*` tables, so point it at a disposable database. |
-| `RedisQueueTest` | `MIGRATION_TEST_REDIS_HOST`, `MIGRATION_TEST_REDIS_PORT`; optional `MIGRATION_TEST_REDIS_DATABASE` (default `5`), `REDIS_CLIENT` (`phpredis` or `predis`) | Flushes the one database index named, before and after. `REDIS_CLIENT` defaults to phpredis when the extension is loaded, otherwise predis. |
+| `RedisQueueTest` | `MIGRATION_TEST_REDIS_HOST`, `MIGRATION_TEST_REDIS_PORT`; optional `MIGRATION_TEST_REDIS_DATABASE` (default `5`), `REDIS_CLIENT` (`phpredis` or `predis`) | Flushes that one database index, before and after: index 5 when the variable is unset or empty, otherwise the index given (`0` included). `REDIS_CLIENT` defaults to phpredis when the extension is loaded, otherwise predis. |
 
 ```bash
 MIGRATION_TEST_PGSQL_URL=pgsql://user:secret@127.0.0.1:5432/legacy \
