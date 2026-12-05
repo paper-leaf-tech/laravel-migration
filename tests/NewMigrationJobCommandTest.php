@@ -3,6 +3,7 @@
 namespace PaperleafTech\LaravelMigration\Tests;
 
 use PaperleafTech\LaravelMigration\Interfaces\MigrationJobInterface;
+use PaperleafTech\LaravelMigration\Jobs\BaseMigrationJob;
 
 class NewMigrationJobCommandTest extends TestCase
 {
@@ -42,15 +43,15 @@ class NewMigrationJobCommandTest extends TestCase
         $this->assertTrue(true, 'The generated stub must not reference undefined variables.');
     }
 
-    public function test_a_generated_job_implements_the_migration_job_interface(): void
+    public function test_a_generated_job_extends_the_base_job_without_the_optional_interface(): void
     {
         $this->artisan('migration:new-job', ['name' => 'ExampleMigrationJob'])->assertExitCode(0);
 
         require_once $this->generated;
 
-        $this->assertInstanceOf(
-            MigrationJobInterface::class,
-            new ('App\\Jobs\\Migration\\ExampleMigrationJob')
-        );
+        $job = new ('App\\Jobs\\Migration\\ExampleMigrationJob');
+
+        $this->assertInstanceOf(BaseMigrationJob::class, $job);
+        $this->assertNotInstanceOf(MigrationJobInterface::class, $job);
     }
 }

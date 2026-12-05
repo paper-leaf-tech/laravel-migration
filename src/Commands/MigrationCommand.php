@@ -11,6 +11,7 @@ use Illuminate\Support\Facades\Redis;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
 use Symfony\Component\Console\Helper\ProgressBar;
+use PaperleafTech\LaravelMigration\Jobs\BaseMigrationJob;
 use PaperleafTech\LaravelMigration\Jobs\MigrationJobSpawner;
 use PaperleafTech\LaravelMigration\Support\SourceIdentifiers;
 
@@ -79,9 +80,18 @@ class MigrationCommand extends Command
     protected $description = 'Migrates the old database records into the new database.';
 
     /**
-     * The queue drivers getQueueCount() knows how to poll.
+     * The queue drivers getQueueCount() knows how to poll. A queue connection
+     * is judged by its configured driver, not by what it is called: a
+     * connection named "migrations" can be a redis queue, and one named
+     * "redis" can be anything.
      */
-    protected const SUPPORTED_QUEUE_CONNECTIONS = ['database', 'redis'];
+    protected const SUPPORTED_QUEUE_DRIVERS = ['database', 'redis'];
+
+    /**
+     * How long the queue depth may stay unchanged before the wait warns that
+     * nothing appears to be consuming it.
+     */
+    protected const STALL_WARNING_SECONDS = 300;
 
     /**
      * Longest gap between queue polls. The wait backs off towards this while
@@ -112,16 +122,19 @@ class MigrationCommand extends Command
             return false;
         }
 
-        if (! in_array($this->queueConnection, self::SUPPORTED_QUEUE_CONNECTIONS, true)) {
+        $driver = $this->queueDriver();
+
+        if (! in_array($driver, self::SUPPORTED_QUEUE_DRIVERS, true)) {
             $this->error(sprintf(
-                'Unsupported queue connection "%s". laravel-migration can only track progress on a %s queue.',
+                'Unsupported queue connection "%s" (driver "%s"). laravel-migration can only track progress on a %s queue.',
                 $this->queueConnection,
-                implode(' or ', self::SUPPORTED_QUEUE_CONNECTIONS)
+                $driver ?? 'not configured',
+                implode(' or ', self::SUPPORTED_QUEUE_DRIVERS)
             ));
             return false;
         }
 
-        if ( $this->queueConnection === 'database' && ! Schema::connection($this->queueDatabase())->hasTable($this->queueTable()) ) {
+        if ( $driver === 'database' && ! Schema::connection($this->queueDatabase())->hasTable($this->queueTable()) ) {
             $this->error(sprintf(
                 'The queue table "%s" is not present on the "%s" database connection. Install it before running a migration.',
                 $this->queueTable(),
@@ -130,35 +143,36 @@ class MigrationCommand extends Command
             return false;
         }
 
-        if ( $this->queueConnection ==='redis') {
-            $ping = $this->redisQueueConnection()->ping();
-            // phpredis
-            if ( $ping instanceof bool ) {
-                if ( $ping !== true ) {
-                    $this->error('Redis server is not reachable or not running.');
-                    return false;
-                }
-            }
-            // predis
-            else {
-                if ( false === class_exists(\Predis\Response\Status::class)
-                    || ($ping instanceof \Predis\Response\Status) && $ping->getPayload() !== 'PONG' ) {
-                    $this->error('Redis server is not reachable or not running.');
-                    return false;
-                }
-            }
+        if ( $driver === 'redis' && ! $this->redisIsReachable() ) {
+            $this->error('Redis server is not reachable or not running.');
+            return false;
         }
 
         // Check that mapping classes exist.
         foreach ($this->mapping as $table => $job) {
-            if (is_string($job) && class_exists($job)) {
-                continue;
+            $class = is_array($job) ? ($job['job'] ?? null) : $job;
+
+            if (! is_string($class) || ! class_exists($class)) {
+                $this->error("The migration job for table '{$table}' is not a valid class.");
+                return false;
             }
-            if (is_array($job) && isset($job['job']) && class_exists($job['job'])) {
-                continue;
+
+            // The spawner and the chunk pipeline call BaseMigrationJob's
+            // methods, so a class that merely has a handleItem() method would
+            // fail on the first chunk, hours into a run, not here.
+            if (! is_subclass_of($class, BaseMigrationJob::class)) {
+                $this->error("The migration job for table '{$table}' ({$class}) must extend ".BaseMigrationJob::class.'.');
+                return false;
             }
-            $this->error("The migration job for table '{$table}' is not a valid class.");
-            return false;
+        }
+
+        // An after job that does not exist would otherwise be skipped without
+        // a word, after every table has already been migrated.
+        foreach ((array) $this->afterJobs as $job) {
+            if (! is_string($job) || ! class_exists($job)) {
+                $this->error(sprintf('The after job "%s" is not a valid class.', is_string($job) ? $job : get_debug_type($job)));
+                return false;
+            }
         }
 
         return true;
@@ -382,15 +396,15 @@ class MigrationCommand extends Command
         return $this->option('chunk-size') === null ? null : $this->chunkSize;
     }
 
-    public function runAfterJobs(ProgressBar $progressBar)
+    /**
+     * @return bool Whether every after job was dispatched and none failed.
+     */
+    public function runAfterJobs(ProgressBar $progressBar): bool
     {
         $jobs     = $this->afterJobs;
-        $jobCount = count($jobs);
-
         $dispatched = 0;
 
         foreach ($jobs as $job) {
-            if ( ! class_exists( $job ) ) continue;
             $this->info('Running after job: '. $job);
 
             if ($this->runSynchronously) {
@@ -406,10 +420,10 @@ class MigrationCommand extends Command
         }
 
         if ($this->shouldWait() && $dispatched > 0) {
-            $this->awaitQueue($progressBar, $dispatched);
+            return $this->awaitQueue($progressBar, $dispatched);
         }
 
-        return;
+        return true;
     }
 
     /**
@@ -428,13 +442,15 @@ class MigrationCommand extends Command
         $progressBar->setFormat('  %current%/%max% jobs [%bar%] %percent:3s%%');
         $progressBar->start($jobCount);
 
-        $remaining = $this->getQueueCount();
-        $wait      = 1;
+        $remaining    = $this->getQueueCount();
+        $wait         = 1;
+        $lastChangeAt = $this->now();
+        $warnedStall  = false;
 
         $progressBar->setProgress(max(0, $jobCount - $remaining));
 
         while ($remaining > 0) {
-            sleep($wait);
+            $this->pause($wait);
 
             $previous  = $remaining;
             $remaining = $this->getQueueCount();
@@ -442,6 +458,23 @@ class MigrationCommand extends Command
             // Redraw after the poll, so the bar shows what was just observed
             // rather than the depth from the previous round.
             $progressBar->setProgress(max(0, $jobCount - $remaining));
+
+            if ($remaining !== $previous) {
+                $lastChangeAt = $this->now();
+                $warnedStall  = false;
+            }
+            // Once per stalled stretch, not per poll: the wait carries on
+            // because the worker may simply have been started late.
+            elseif (! $warnedStall && $this->now() - $lastChangeAt >= static::STALL_WARNING_SECONDS) {
+                $warnedStall = true;
+                $this->newLine();
+                $this->warn(sprintf(
+                    'The queue has not moved for %d minutes. No worker appears to be processing the "%s" queue on the "%s" connection. Still waiting.',
+                    intdiv(static::STALL_WARNING_SECONDS, 60),
+                    $this->queueName,
+                    $this->queueConnection
+                ));
+            }
 
             // Responsive while the queue is moving, quiet while it is not.
             $wait = $remaining === $previous
@@ -453,6 +486,22 @@ class MigrationCommand extends Command
         $progressBar->finish();
 
         return $this->reportFailures($failedBefore);
+    }
+
+    /**
+     * Seconds, from a clock a test can control.
+     */
+    protected function now(): float
+    {
+        return microtime(true);
+    }
+
+    /**
+     * Wait between queue polls.
+     */
+    protected function pause(int $seconds): void
+    {
+        sleep($seconds);
     }
 
     /**
@@ -492,18 +541,17 @@ class MigrationCommand extends Command
         $connection = config('queue.failed.database');
         $table      = config('queue.failed.table') ?? 'failed_jobs';
 
-        try {
-            if (! Schema::connection($connection)->hasTable($table)) {
-                return 0;
-            }
-
-            return DB::connection($connection)
-                ->table($table)
-                ->where('queue', $this->queueName)
-                ->count();
-        } catch (\Throwable $e) {
+        if (! Schema::connection($connection)->hasTable($table)) {
             return 0;
         }
+
+        // Anything else going wrong here (a bad connection, a permissions
+        // error) propagates: reporting zero failures would make a broken
+        // check look like a clean run.
+        return DB::connection($connection)
+            ->table($table)
+            ->where('queue', $this->queueName)
+            ->count();
     }
 
     /**
@@ -514,7 +562,7 @@ class MigrationCommand extends Command
      */
     protected function getQueueCount(): int
     {
-        switch ($this->queueConnection) {
+        switch ($this->queueDriver()) {
             case 'database':
                 return DB::connection($this->queueDatabase())
                     ->table($this->queueTable())
@@ -531,8 +579,57 @@ class MigrationCommand extends Command
                     + $redis->zcard("queues:{$this->queueName}:delayed");
 
             default:
-                throw new \RuntimeException("Unsupported queue connection: {$this->queueConnection}");
+                throw new \RuntimeException(sprintf(
+                    'Unsupported queue connection "%s" (driver "%s").',
+                    $this->queueConnection,
+                    $this->queueDriver() ?? 'not configured'
+                ));
         }
+    }
+
+    /**
+     * The driver behind the configured queue connection, or null when the
+     * connection is not defined.
+     */
+    protected function queueDriver(): ?string
+    {
+        return config("queue.connections.{$this->queueConnection}.driver");
+    }
+
+    /**
+     * Whether the queue's Redis server answers a ping. A connection failure
+     * is an unreachable server, not a stack trace.
+     */
+    protected function redisIsReachable(): bool
+    {
+        try {
+            return $this->isRedisPong($this->redisQueueConnection()->ping());
+        } catch (\Throwable $e) {
+            return false;
+        }
+    }
+
+    /**
+     * Interpret a ping reply. The clients disagree: phpredis returns true,
+     * some versions and proxies return "+PONG" or "PONG", and predis returns
+     * a Status object whose payload is "PONG". The object is recognised by
+     * its getPayload() method so predis does not need to be installed.
+     */
+    protected function isRedisPong(mixed $reply): bool
+    {
+        if ($reply === true) {
+            return true;
+        }
+
+        if (is_string($reply)) {
+            return ltrim($reply, '+') === 'PONG';
+        }
+
+        if (is_object($reply) && method_exists($reply, 'getPayload')) {
+            return $reply->getPayload() === 'PONG';
+        }
+
+        return false;
     }
 
     /**
@@ -596,7 +693,7 @@ class MigrationCommand extends Command
 
         if ( ! empty($this->afterJobs) ) {
             $this->components->info('After jobs');
-            $this->runAfterJobs($progressBar);
+            $succeeded = $this->runAfterJobs($progressBar) && $succeeded;
         }
 
         $this->reportSummary();

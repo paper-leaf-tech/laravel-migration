@@ -12,7 +12,7 @@ A Laravel package to simplify the process of running repeatable data migrations 
 
 - Laravel 11, 12 or 13 (the suite runs against all three)
 - PHP 8.2+
-- A `database` or `redis` queue connection. These are the only two drivers the command's queue-wait logic understands; any other value for `queue_connection` will fail once a migration starts.
+- A queue connection whose driver is `database` or `redis`. These are the only two drivers the command's queue-wait logic understands. The driver is read from `queue.connections.{name}.driver`, so the connection's name does not matter; any other driver is rejected before a migration starts.
 - If using a database queue the [jobs table](https://laravel.com/docs/12.x/queues#driver-prerequisites) must be present. A redis queue can ignore this requirement.
 - A source and destination on any of MySQL, MariaDB, PostgreSQL or SQLite, in any combination. See [Source and destination databases](#-source-and-destination-databases).
 
