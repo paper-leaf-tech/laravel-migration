@@ -393,6 +393,10 @@ class MigrationCommand extends Command
         }
 
         if ($this->dryRun) {
+            foreach ($jobs as $table => $job) {
+                $this->warnIfSingleChunk($table, $job);
+            }
+
             return $succeeded;
         }
 
@@ -406,6 +410,8 @@ class MigrationCommand extends Command
                     $this->pluralise($job->jobCount, 'job')
                 )
             );
+
+            $this->warnIfSingleChunk($table, $job);
         }
 
         // A synchronous run never reaches a queue, so nothing can be counted
@@ -832,6 +838,20 @@ class MigrationCommand extends Command
             count($ungrouped) === 1 ? 'it' : 'them',
             implode(', ', $ungrouped)
         ));
+    }
+
+    /**
+     * A table with no key to split by is one job, which a large table can run
+     * past the worker timeout.
+     */
+    protected function warnIfSingleChunk(string $table, MigrationJobSpawner $job): void
+    {
+        if ($job->singleChunk) {
+            $this->warn(sprintf(
+                '%s has no primary key or non-null unique index, so it runs as one job and a large table can outlast the worker timeout.',
+                $table
+            ));
+        }
     }
 
     /**

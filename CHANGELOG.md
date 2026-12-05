@@ -7,6 +7,11 @@ All notable changes to `laravel-migration` will be documented in this file
 ### Breaking changes
 
 - **Two selected columns that share an alias now stop the run before anything is dispatched.** A column is aliased as the initials of its table name plus the column name, so `USERS.NAME` and `UNITS.NAME` are both `U_NAME`, and the job saw whichever value the driver kept. The command now refuses that select with an error naming the colliding `table.column` pairs and the alias. A select-everything join that collides on columns the job never read used to run and now stops; add a `columns` setting that selects only one column of each pair. On a PostgreSQL source, aliases are compared by their first 63 bytes, because PostgreSQL truncates longer identifiers.
+- **A table with no primary key now runs as one job.** With neither a primary key nor a unique index whose columns are all `NOT NULL`, the table is planned as a single chunk job that reads every row, and the command warns about it. It used to be split into parallel `LIMIT`/`OFFSET` chunks with no `ORDER BY`, which processed some rows twice and skipped others. A big table can now outlast `retry_after` or the worker timeout, so give it a primary key or unique index on the source, or raise those limits.
+
+### Fixed
+
+- **A table with no primary key is no longer chunked without an order.** When it has a unique index whose columns are all `NOT NULL`, the narrowest such index is used as the key, exactly as a primary key would be (the first on a tie), and a warning names it. A PostgreSQL partial unique index is reported like a full one, so one that covers only some rows can be picked although it is not a true key. Otherwise the table runs as one job; see the breaking changes.
 
 ## 3.0.0
 

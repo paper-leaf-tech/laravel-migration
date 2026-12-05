@@ -38,14 +38,22 @@ class MigrationJobSpawner
     public int $jobCount = 0;
 
     /**
+     * True when the table has neither a primary key nor a non-null unique
+     * index, so it is planned as one chunk job. The command reads this to warn
+     * that a large table can outlast the worker timeout.
+     */
+    public bool $singleChunk = false;
+
+    /**
      * The single column integer primary key used for keyset chunking, or null
      * when the table is not eligible and offset chunking is used instead.
      */
     protected ?string $keyColumn = null;
 
     /**
-     * The base table's primary key columns. Used to order the offset chunking
-     * fallback. Empty when the table has no primary key.
+     * The base table's key columns: its primary key or, failing that, its
+     * best non-null unique index. Used to order the offset chunking fallback.
+     * Empty when the table has neither, in which case it runs as one chunk.
      */
     protected array $primaryKeyColumns = [];
 
@@ -111,6 +119,10 @@ class MigrationJobSpawner
         // no SQL until handle().
         $this->assertConstraintsAreUnbound();
 
+        // Nothing stable to order or split by: one chunk job reads the whole
+        // table, so every row is processed exactly once.
+        $this->singleChunk = $this->primaryKeyColumns === [];
+
         // Keyset chunking gets its totals from the boundary query, which walks
         // the key column once and reports both the boundaries and the distinct
         // key count. Only the offset fallback needs a separate count.
@@ -120,9 +132,11 @@ class MigrationJobSpawner
             $this->applyConstraints($count_query);
 
             $this->totalCount = $count_query->count();
-            $this->jobCount = $this->totalCount === 0
-                ? 0
-                : (int) ceil($this->totalCount / $this->chunk_size);
+            $this->jobCount = match (true) {
+                $this->totalCount === 0 => 0,
+                $this->singleChunk => 1,
+                default => (int) ceil($this->totalCount / $this->chunk_size),
+            };
 
             return;
         }
@@ -192,11 +206,29 @@ class MigrationJobSpawner
      *
      * Offset chunking is retained, but ordered by the primary key so that the
      * sequence of rows is stable across the separate per chunk queries. A
-     * table with no primary key at all has nothing deterministic to order by
-     * and keeps the previous behaviour, having warned in the constructor.
+     * table with no primary key and no non-null unique index has nothing
+     * deterministic to order by, so it yields one query for the whole table:
+     * no skip, no take (a take of chunk_size would silently drop the rest) and
+     * no ORDER BY.
      */
     protected function offsetChunkQueries(array $selectColumns): \Generator
     {
+        if ($this->singleChunk) {
+            if ($this->jobCount === 0) {
+                return;
+            }
+
+            $query = DB::connection($this->conn)
+                ->table($this->table_expr)
+                ->select($selectColumns);
+
+            $this->applyConstraints($query);
+
+            yield $query;
+
+            return;
+        }
+
         $orderBy = $this->getFallbackOrderBy();
 
         for ($i = 0; $i < $this->jobCount; $i++) {
@@ -526,20 +558,57 @@ class MigrationJobSpawner
     }
 
     /**
-     * @return array<int, string> The base table's primary key columns.
+     * The columns that identify a row of the base table: its primary key or,
+     * when it has none, its narrowest unique index whose columns are all NOT
+     * NULL. The rest of the spawner treats the result exactly as a primary key
+     * (keyset eligibility, offset ORDER BY, the projection always including it).
+     *
+     * A nullable unique index is not a key: most engines allow several NULLs
+     * in one, so it cannot order rows deterministically. Of the qualifying
+     * indexes the one with the fewest columns wins, the first returned on a tie.
+     *
+     * Known limitation: PostgreSQL reports a partial unique index like a full
+     * one, so one that only covers some rows can be picked although it is not
+     * a true key.
+     *
+     * @return array<int, string> Empty when the table has no usable key.
      */
     protected function resolvePrimaryKeyColumns(): array
     {
-        $primary = collect($this->sourceIndexes($this->table))
+        $indexes = $this->sourceIndexes($this->table);
+
+        $primary = collect($indexes)
             ->first(fn (array $index): bool => ($index['primary'] ?? false) === true);
 
-        if ($primary === null) {
-            $this->warn('has no primary key, so its chunks cannot be ordered deterministically. Rows may be processed twice or skipped');
-
-            return [];
+        if ($primary !== null) {
+            return array_values($primary['columns']);
         }
 
-        return array_values($primary['columns']);
+        $nullable = collect($this->sourceColumns($this->table))
+            ->mapWithKeys(fn (array $column): array => [$column['name'] => ($column['nullable'] ?? true) !== false]);
+
+        $unique = collect($indexes)
+            ->filter(fn (array $index): bool => ($index['unique'] ?? false) === true
+                && ($index['columns'] ?? []) !== []
+                && collect($index['columns'])->every(fn (string $column): bool => $nullable->get($column, true) === false))
+            ->values()
+            // sortBy is stable, so equal widths keep getIndexes() order.
+            ->sortBy(fn (array $index): int => count($index['columns']))
+            ->first();
+
+        if ($unique !== null) {
+            $this->warn(sprintf(
+                'has no primary key, so its chunks are ordered by unique index %s (%s)',
+                $unique['name'] ?? '(unnamed)',
+                implode(', ', $unique['columns'])
+            ));
+
+            return array_values($unique['columns']);
+        }
+
+        $this->warn('has no primary key or non-null unique index, so it runs as one chunk job: its rows cannot be split across jobs without being processed twice or skipped. Add a primary key or unique index to the source table to split it');
+
+        return [];
     }
 
     /**

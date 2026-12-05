@@ -259,7 +259,7 @@ Keyset chunking engages when both hold:
 - The source table has a **single-column integer primary key**. Boundary values are inlined into the chunk SQL rather than bound, so the integer restriction is what makes the query safe to build.
 - The source engine supports window functions — **MySQL 8.0+, MariaDB 10.2+, SQLite 3.25+, PostgreSQL or SQL Server**. A third-party driver not in that list falls back to offset chunking rather than risk boundary SQL it may not accept.
 
-Otherwise the package falls back to offset chunking with an `ORDER BY` over the primary key, which is still deterministic. A table with **no primary key at all** has nothing stable to order by, so it keeps the old unordered behaviour and logs a warning naming the table. If you migrate such a table, add a primary key to the source or accept that rows may be processed twice or skipped.
+Otherwise the package falls back to offset chunking with an `ORDER BY` over the primary key, which is still deterministic. A table with **no primary key** uses its narrowest unique index whose columns are all `NOT NULL` as the key instead (the fewest columns wins, the first on a tie), and logs a warning naming the index. A PostgreSQL partial unique index is reported like a full one, so one that covers only some rows can be picked although it is not a true key. A table with neither a primary key nor such an index cannot be split without rows being processed twice or skipped, so it runs as **one chunk job** and the command warns about it, in a normal run and in `--dry-run`. A large table run that way can outlast the worker timeout and the connection's `retry_after`; add a primary key or unique index to the source table to split it.
 
 Two things worth knowing:
 
