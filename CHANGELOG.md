@@ -28,6 +28,7 @@ their rows being visible before the chunk ends, or if you extend
   - `migrateJobGroup(array $group, ProgressBar $progressBar)` is now `migrateJobGroup(array $group, ProgressBar $progressBar, ?bool $sync = null)`, and `shouldWait()` is now `shouldWait(?bool $sync = null)`. An override must accept the new parameter.
   - `runAfterJobs()` now declares a `bool` return type (whether every after job was dispatched and none failed). An override must declare it too.
   - `$dependancyMapping` is renamed `$dependencyMapping`.
+  - `handle()` now calls `loadConfiguration()` at the start of every run, which sets `$queueName`, `$queueConnection`, `$connection`, `$chunkSize`, `$mapping`, `$dependencyMapping` and `$afterJobs` from config. A subclass that sets any of them in its constructor silently gets the configured values back on a run. Override `loadConfiguration()` instead: call `parent::loadConfiguration()`, then adjust.
   - New protected members a subclass may collide with: `loadConfiguration()`, `queueDriver()`, `redisIsReachable()`, `isRedisPong()`, `now()`, `pause()`, `STALL_WARNING_SECONDS`, `$migratingAll` and `$waitsOnQueue`. `verifyEnvironment()` reads the last two, which `handle()` sets from the run's options.
 - A failing after-job now makes the run exit non-zero, and an unreadable failed-jobs connection is reported before a run that will wait on the queue starts; a run in either state previously reported success or counted zero failures.
 

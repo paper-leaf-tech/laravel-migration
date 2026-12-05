@@ -135,6 +135,10 @@ class MigrationCommand extends Command
      * handle() calls this on every run: Artisan resolves a command once and
      * reuses the instance, so configuration read only at construction would
      * miss any change made after the first run in the same process.
+     *
+     * Because of that, a subclass that sets any of these properties in its
+     * constructor has them overwritten on every run. To change them, override
+     * this method, call parent::loadConfiguration(), then adjust.
      */
     protected function loadConfiguration(): void
     {
