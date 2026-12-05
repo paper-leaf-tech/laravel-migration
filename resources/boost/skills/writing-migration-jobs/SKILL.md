@@ -161,14 +161,15 @@ protected function runsInTransaction(): bool
 }
 ```
 
-It covers only writes on that connection. Writes on another connection, and
+The transaction covers only writes on the writer's connection. Writes on
+another connection, and
 side effects such as mail, are not rolled back. A job dispatched from the chunk
 is pushed at once and survives a rollback, unless the queue connection has
 `after_commit` enabled (or the dispatch uses `afterCommit()`), which defers the
 push to the commit and drops it on rollback, or the queue is a `database` queue
 on the writer's own connection, whose push is a write inside the transaction.
 
-It does not make a chunk exactly-once. A second worker that takes the chunk
+Nor does it make a chunk exactly-once. A second worker that takes the chunk
 while the first is still running past the queue connection's `retry_after`
 commits it again, and a worker that dies after the commit but before the queue
 deletes the job leaves a retry that writes the committed chunk again. A chunk
