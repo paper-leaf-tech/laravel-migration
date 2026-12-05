@@ -25,29 +25,32 @@ class NewMigrationJobCommand extends Command
      */
     public function handle(): int
     {
-        $stub_path = __DIR__. '/../../stubs/DummyJob.php.stub';
+        $stub_path = __DIR__.'/../../stubs/DummyJob.php.stub';
         $base_destination = app_path('Jobs/Migration');
 
-        $name             = $this->argument('name');
-        $class_name       = str($name)->studly(); // Converts to StudlyCase
-        if ( str_contains($class_name, "{") ) {
-            $this->error("Invalid job name. Please provide your own class name for the job.");
+        $name = $this->argument('name');
+        $class_name = str($name)->studly(); // Converts to StudlyCase
+        if (str_contains($class_name, '{')) {
+            $this->error('Invalid job name. Please provide your own class name for the job.');
+
             return Command::FAILURE;
         }
 
-        $destination_path = $base_destination . '/' . $class_name . '.php';
+        $destination_path = $base_destination.'/'.$class_name.'.php';
 
         if (! file_exists($stub_path)) {
             $this->error("Stub file not found at: {$stub_path}");
+
             return Command::FAILURE;
         }
 
-        if (!is_dir($base_destination)) {
+        if (! is_dir($base_destination)) {
             mkdir($base_destination, 0755, true);
         }
 
         if (file_exists($destination_path)) {
             $this->error("Job already exists at: {$destination_path}");
+
             return Command::FAILURE;
         }
 

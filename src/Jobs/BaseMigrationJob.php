@@ -3,13 +3,13 @@
 namespace PaperleafTech\LaravelMigration\Jobs;
 
 use Illuminate\Bus\Queueable;
+use Illuminate\Contracts\Queue\ShouldQueue;
+use Illuminate\Foundation\Bus\Dispatchable;
+use Illuminate\Queue\InteractsWithQueue;
+use Illuminate\Queue\SerializesModels;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\LazyCollection;
 use PaperleafTech\LaravelMigration\Support\BulkWriter;
-use Illuminate\Queue\SerializesModels;
-use Illuminate\Queue\InteractsWithQueue;
-use Illuminate\Contracts\Queue\ShouldQueue;
-use Illuminate\Foundation\Bus\Dispatchable;
 
 class BaseMigrationJob implements ShouldQueue
 {
@@ -60,25 +60,26 @@ class BaseMigrationJob implements ShouldQueue
     public function setQuery(string $query): static
     {
         $this->query = $query;
+
         return $this;
     }
 
     public function setConnection(string $conn): static
     {
         $this->conn = $conn;
+
         return $this;
     }
 
     public function setTable(string $table): static
     {
         $this->table = $table;
+
         return $this;
     }
 
     /**
      * Execute the job.
-     *
-     * @return void
      */
     public function handle(): void
     {
@@ -143,7 +144,7 @@ class BaseMigrationJob implements ShouldQueue
      * handleItem() never holds the whole chunk in memory at once, and a job
      * that wants the whole chunk can still collect() it.
      *
-     * @return \Illuminate\Support\LazyCollection<int, object>
+     * @return LazyCollection<int, object>
      */
     protected function fetchChunk(): LazyCollection
     {
@@ -153,9 +154,7 @@ class BaseMigrationJob implements ShouldQueue
     /**
      * This function is implemented in child class.
      */
-    public function handleItem(object $item): void
-    {
-    }
+    public function handleItem(object $item): void {}
 
     /**
      * Sanitize a text string from the old database.

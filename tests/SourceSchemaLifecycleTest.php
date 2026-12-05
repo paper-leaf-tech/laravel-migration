@@ -133,16 +133,8 @@ class SourceSchemaLifecycleTest extends TestCase
         // query is only built when there is at least one row.
         DB::connection('migration')->table('USERS')->insert(['ID' => 1]);
 
-        $spawner = new class(
-            RecordingJob::class,
-            'migration',
-            'USERS',
-            MigrationCommand::getTableNameExpression('USERS'),
-            [],
-            [],
-            100,
-            true,
-        ) extends MigrationJobSpawner {
+        $spawner = new class(RecordingJob::class, 'migration', 'USERS', MigrationCommand::getTableNameExpression('USERS'), [], [], 100, true) extends MigrationJobSpawner
+        {
             protected function applyConstraints(Builder $query): void
             {
                 $query->where('ID', '>', 0);
@@ -166,16 +158,8 @@ class SourceSchemaLifecycleTest extends TestCase
         $this->expectException(LogicException::class);
         $this->expectExceptionMessage('without their bindings');
 
-        new class(
-            RecordingJob::class,
-            'migration',
-            'USERS',
-            MigrationCommand::getTableNameExpression('USERS'),
-            [],
-            [],
-            100,
-            true,
-        ) extends MigrationJobSpawner {
+        new class(RecordingJob::class, 'migration', 'USERS', MigrationCommand::getTableNameExpression('USERS'), [], [], 100, true) extends MigrationJobSpawner
+        {
             protected function applyConstraints(Builder $query): void
             {
                 $query->where('ID', '>', 0);

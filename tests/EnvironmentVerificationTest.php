@@ -3,10 +3,10 @@
 namespace PaperleafTech\LaravelMigration\Tests;
 
 use Illuminate\Console\OutputStyle;
-use PHPUnit\Framework\Attributes\DataProvider;
 use PaperleafTech\LaravelMigration\Commands\MigrationCommand;
 use PaperleafTech\LaravelMigration\Tests\Fixtures\CountingJob;
 use PaperleafTech\LaravelMigration\Tests\Fixtures\NoopAfterJob;
+use PHPUnit\Framework\Attributes\DataProvider;
 use Symfony\Component\Console\Input\ArrayInput;
 use Symfony\Component\Console\Output\BufferedOutput;
 
@@ -32,13 +32,15 @@ class EnvironmentVerificationTest extends TestCase
             'status string with prefix' => ['+PONG', true],
             'bare status string' => ['PONG', true],
             'unexpected string' => ['LOADING', false],
-            'predis status with PONG payload' => [new class {
+            'predis status with PONG payload' => [new class
+            {
                 public function getPayload(): string
                 {
                     return 'PONG';
                 }
             }, true],
-            'predis status with other payload' => [new class {
+            'predis status with other payload' => [new class
+            {
                 public function getPayload(): string
                 {
                     return 'ERR';
@@ -48,12 +50,11 @@ class EnvironmentVerificationTest extends TestCase
         ];
     }
 
-    /**
-     */
     #[DataProvider('pingReplies')]
     public function test_a_redis_ping_reply_is_interpreted_for_every_client_shape(mixed $reply, bool $expected): void
     {
-        $command = new class extends MigrationCommand {
+        $command = new class extends MigrationCommand
+        {
             public function interpret(mixed $reply): bool
             {
                 return $this->isRedisPong($reply);
@@ -167,7 +168,8 @@ class EnvironmentVerificationTest extends TestCase
 
     private function command(RedisStub $redis): MigrationCommand
     {
-        $command = new class($redis) extends MigrationCommand {
+        $command = new class($redis) extends MigrationCommand
+        {
             public function __construct(private RedisStub $redis)
             {
                 parent::__construct();
@@ -201,8 +203,7 @@ class RedisStub
         private mixed $ping = true,
         private bool $throws = false,
         private int $depth = 0,
-    ) {
-    }
+    ) {}
 
     public function ping(): mixed
     {

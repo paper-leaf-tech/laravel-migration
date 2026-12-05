@@ -5,15 +5,15 @@ namespace PaperleafTech\LaravelMigration\Commands;
 use Illuminate\Console\Command;
 use Illuminate\Database\Query\Expression;
 use Illuminate\Support\Arr;
-use Illuminate\Support\Str;
 use Illuminate\Support\Facades\Cache;
-use Illuminate\Support\Facades\Redis;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Redis;
 use Illuminate\Support\Facades\Schema;
-use Symfony\Component\Console\Helper\ProgressBar;
+use Illuminate\Support\Str;
 use PaperleafTech\LaravelMigration\Jobs\BaseMigrationJob;
 use PaperleafTech\LaravelMigration\Jobs\MigrationJobSpawner;
 use PaperleafTech\LaravelMigration\Support\SourceIdentifiers;
+use Symfony\Component\Console\Helper\ProgressBar;
 
 class MigrationCommand extends Command
 {
@@ -38,11 +38,17 @@ class MigrationCommand extends Command
         {--dry-run : Report what would be dispatched without dispatching anything}';
 
     protected $queueName;
+
     protected $queueConnection;
+
     protected $connection;
+
     protected $chunkSize;
+
     protected $mapping;
+
     protected $dependencyMapping;
+
     protected $afterJobs;
 
     /**
@@ -119,21 +125,22 @@ class MigrationCommand extends Command
      */
     protected function loadConfiguration(): void
     {
-        $this->queueName         = config('laravel-migration.queue_name');
-        $this->queueConnection   = config('laravel-migration.queue_connection');
-        $this->connection        = config('laravel-migration.database_connection');
-        $this->chunkSize         = config('laravel-migration.default_chunk_size');
-        $this->mapping           = config('laravel-migration.table_job_mapping');
+        $this->queueName = config('laravel-migration.queue_name');
+        $this->queueConnection = config('laravel-migration.queue_connection');
+        $this->connection = config('laravel-migration.database_connection');
+        $this->chunkSize = config('laravel-migration.default_chunk_size');
+        $this->mapping = config('laravel-migration.table_job_mapping');
         $this->dependencyMapping = config('laravel-migration.table_dependency_groups');
-        $this->afterJobs         = config('laravel-migration.after_jobs', []);
+        $this->afterJobs = config('laravel-migration.after_jobs', []);
     }
 
     public function verifyEnvironment(): bool
     {
         // Check if the migration connection is set, and valid.
-        $connection = config('database.connections.'. $this->connection);
+        $connection = config('database.connections.'.$this->connection);
         if (! $connection) {
             $this->error('The migration source and destination are not set or valid in your config/laravel-migration.php file.');
+
             return false;
         }
 
@@ -146,20 +153,23 @@ class MigrationCommand extends Command
                 $driver ?? 'not configured',
                 implode(' or ', self::SUPPORTED_QUEUE_DRIVERS)
             ));
+
             return false;
         }
 
-        if ( $driver === 'database' && ! Schema::connection($this->queueDatabase())->hasTable($this->queueTable()) ) {
+        if ($driver === 'database' && ! Schema::connection($this->queueDatabase())->hasTable($this->queueTable())) {
             $this->error(sprintf(
                 'The queue table "%s" is not present on the "%s" database connection. Install it before running a migration.',
                 $this->queueTable(),
                 $this->queueDatabase() ?? config('database.default')
             ));
+
             return false;
         }
 
-        if ( $driver === 'redis' && ! $this->redisIsReachable() ) {
+        if ($driver === 'redis' && ! $this->redisIsReachable()) {
             $this->error('Redis server is not reachable or not running.');
+
             return false;
         }
 
@@ -173,6 +183,7 @@ class MigrationCommand extends Command
                 config('queue.failed.database') ?? config('database.default'),
                 $e->getMessage()
             ));
+
             return false;
         }
 
@@ -182,6 +193,7 @@ class MigrationCommand extends Command
 
             if (! is_string($class) || ! class_exists($class)) {
                 $this->error("The migration job for table '{$table}' is not a valid class.");
+
                 return false;
             }
 
@@ -190,6 +202,7 @@ class MigrationCommand extends Command
             // fail on the first chunk, hours into a run, not here.
             if (! is_subclass_of($class, BaseMigrationJob::class)) {
                 $this->error("The migration job for table '{$table}' ({$class}) must extend ".BaseMigrationJob::class.'.');
+
                 return false;
             }
         }
@@ -199,6 +212,7 @@ class MigrationCommand extends Command
         foreach ((array) $this->afterJobs as $job) {
             if (! is_string($job) || ! class_exists($job)) {
                 $this->error(sprintf('The after job "%s" is not a valid class.', is_string($job) ? $job : get_debug_type($job)));
+
                 return false;
             }
         }
@@ -223,25 +237,26 @@ class MigrationCommand extends Command
 
         if (! $this->verifyEnvironment()) {
             return Command::FAILURE;
-        };
+        }
 
         // Artisan resolves a command once and reuses it, so per-run state has
         // to be cleared rather than assumed fresh.
-        $this->plan             = [];
-        $this->startedAt        = microtime(true);
+        $this->plan = [];
+        $this->startedAt = microtime(true);
         $this->runSynchronously = (bool) $this->option('sync');
-        $this->skipWaiting      = (bool) $this->option('no-wait');
-        $this->dryRun           = (bool) $this->option('dry-run');
+        $this->skipWaiting = (bool) $this->option('no-wait');
+        $this->dryRun = (bool) $this->option('dry-run');
 
         $opts = $this->options();
         $args = $this->arguments();
 
         $table = Arr::get($args, 'table', null);
-        $all   = (bool) Arr::get($opts, 'all', false);
+        $all = (bool) Arr::get($opts, 'all', false);
         $group = (int) Arr::get($opts, 'group', 0);
 
         if ($table === null && $all === false) {
             $this->error('Specify a table or choose to migrate all tables.');
+
             return Command::FAILURE;
         }
 
@@ -318,8 +333,9 @@ class MigrationCommand extends Command
             $migrationItem = self::getMigrationItem($this->mapping, $table, $this->chunkSizeOverride());
 
             if (! $migrationItem) {
-                $this->error('Invalid migration job. Check if '. $table .' has valid mapping entry.');
+                $this->error('Invalid migration job. Check if '.$table.' has valid mapping entry.');
                 $succeeded = false;
+
                 continue;
             }
 
@@ -327,11 +343,12 @@ class MigrationCommand extends Command
 
             if ($spawnerJobInstance === null) {
                 $succeeded = false;
+
                 continue;
             }
 
             $jobs[$table] = $spawnerJobInstance;
-            $jobCount    += $spawnerJobInstance->jobCount;
+            $jobCount += $spawnerJobInstance->jobCount;
         }
 
         // Chunks are planned and pushed here in the command process rather
@@ -437,14 +454,15 @@ class MigrationCommand extends Command
      */
     public function runAfterJobs(ProgressBar $progressBar): bool
     {
-        $jobs     = $this->afterJobs;
+        $jobs = $this->afterJobs;
         $dispatched = 0;
 
         foreach ($jobs as $job) {
-            $this->info('Running after job: '. $job);
+            $this->info('Running after job: '.$job);
 
             if ($this->runSynchronously) {
                 dispatch_sync(new $job);
+
                 continue;
             }
 
@@ -478,17 +496,17 @@ class MigrationCommand extends Command
         $progressBar->setFormat('  %current%/%max% jobs [%bar%] %percent:3s%%');
         $progressBar->start($jobCount);
 
-        $remaining    = $this->getQueueCount();
-        $wait         = 1;
+        $remaining = $this->getQueueCount();
+        $wait = 1;
         $lastChangeAt = $this->now();
-        $warnedStall  = false;
+        $warnedStall = false;
 
         $progressBar->setProgress(max(0, $jobCount - $remaining));
 
         while ($remaining > 0) {
             $this->pause($wait);
 
-            $previous  = $remaining;
+            $previous = $remaining;
             $remaining = $this->getQueueCount();
 
             // Redraw after the poll, so the bar shows what was just observed
@@ -497,7 +515,7 @@ class MigrationCommand extends Command
 
             if ($remaining !== $previous) {
                 $lastChangeAt = $this->now();
-                $warnedStall  = false;
+                $warnedStall = false;
             }
             // Once per stalled stretch, not per poll: the wait carries on
             // because the worker may simply have been started late.
@@ -575,7 +593,7 @@ class MigrationCommand extends Command
     protected function failedJobCount(): int
     {
         $connection = config('queue.failed.database');
-        $table      = config('queue.failed.table') ?? 'failed_jobs';
+        $table = config('queue.failed.table') ?? 'failed_jobs';
 
         if (! Schema::connection($connection)->hasTable($table)) {
             return 0;
@@ -727,7 +745,7 @@ class MigrationCommand extends Command
             return $succeeded;
         }
 
-        if ( ! empty($this->afterJobs) ) {
+        if (! empty($this->afterJobs)) {
             $this->components->info('After jobs');
             $succeeded = $this->runAfterJobs($progressBar) && $succeeded;
         }
@@ -814,8 +832,9 @@ class MigrationCommand extends Command
     {
         $migrationItem = self::getMigrationItem($this->mapping, $table, $this->chunkSizeOverride());
 
-        if (! array_key_exists($table, $this->mapping) || null === $migrationItem) {
-            $this->error('The table ' . $table . ' does not exist in our job mapping, or the migration job does not exist.');
+        if (! array_key_exists($table, $this->mapping) || $migrationItem === null) {
+            $this->error('The table '.$table.' does not exist in our job mapping, or the migration job does not exist.');
+
             return false;
         }
 
@@ -891,7 +910,7 @@ class MigrationCommand extends Command
 
     public static function getMigrationItem(string|array $mapping, string $table, ?int $chunkSizeOverride = null): ?array
     {
-        $chunkSize     = $chunkSizeOverride ?? config('laravel-migration.default_chunk_size');
+        $chunkSize = $chunkSizeOverride ?? config('laravel-migration.default_chunk_size');
         $migrationItem = $mapping[$table] ?? null;
 
         if (is_null($migrationItem)) {
@@ -902,11 +921,12 @@ class MigrationCommand extends Command
             if (! class_exists($migrationItem)) {
                 return null;
             }
+
             return [
-                'job'        => $migrationItem,
-                'wheres'     => [],
-                'joins'      => [],
-                'columns'    => [],
+                'job' => $migrationItem,
+                'wheres' => [],
+                'joins' => [],
+                'columns' => [],
                 'chunk_size' => $chunkSize,
             ];
         }
@@ -916,10 +936,10 @@ class MigrationCommand extends Command
         }
 
         return [
-            'job'        => $migrationItem['job'],
-            'wheres'     => $migrationItem['wheres'] ?? [],
-            'joins'      => $migrationItem['joins'] ?? [],
-            'columns'    => $migrationItem['columns'] ?? [],
+            'job' => $migrationItem['job'],
+            'wheres' => $migrationItem['wheres'] ?? [],
+            'joins' => $migrationItem['joins'] ?? [],
+            'columns' => $migrationItem['columns'] ?? [],
             'chunk_size' => $chunkSizeOverride ?? $migrationItem['chunk_size'] ?? $chunkSize,
         ];
     }

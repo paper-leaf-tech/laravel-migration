@@ -9,7 +9,5 @@ namespace PaperleafTech\LaravelMigration\Tests\Fixtures;
  */
 class InstantQueueCommand extends ScriptedQueueCommand
 {
-    protected function pause(int $seconds): void
-    {
-    }
+    protected function pause(int $seconds): void {}
 }

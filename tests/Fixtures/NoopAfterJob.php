@@ -14,7 +14,5 @@ class NoopAfterJob implements ShouldQueue
 {
     use Dispatchable, Queueable;
 
-    public function handle(): void
-    {
-    }
+    public function handle(): void {}
 }
