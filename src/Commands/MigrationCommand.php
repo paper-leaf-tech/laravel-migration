@@ -67,6 +67,19 @@ class MigrationCommand extends Command
     protected bool $dryRun = false;
 
     /**
+     * Whether this run migrates every table (--all), the only kind of run
+     * that dispatches after jobs. True until handle() reads the options, so
+     * a caller verifying the environment directly gets every check.
+     */
+    protected bool $migratingAll = true;
+
+    /**
+     * Whether this run will wait on the queue, and so count failed jobs.
+     * True until handle() reads the options, for the same reason.
+     */
+    protected bool $waitsOnQueue = true;
+
+    /**
      * Collected [table, rows, jobs] rows for the dry-run report.
      *
      * @var array<int, array{0: string, 1: int, 2: int}>
@@ -175,18 +188,22 @@ class MigrationCommand extends Command
             return false;
         }
 
-        // Counting failures happens mid-run, after chunks are dispatched. A
-        // broken failed-jobs connection is cheaper to find out about now.
-        try {
-            $this->failedJobCount();
-        } catch (\Throwable $e) {
-            $this->error(sprintf(
-                'Failed jobs cannot be read from the "%s" database connection (queue.failed.database): %s',
-                config('queue.failed.database') ?? config('database.default'),
-                $e->getMessage()
-            ));
+        // Counting failures happens mid-run, after chunks are dispatched, and
+        // only while waiting on the queue. A broken failed-jobs connection is
+        // cheaper to find out about now, but a run that never waits never
+        // reads it and should not be stopped by it.
+        if ($this->waitsOnQueue) {
+            try {
+                $this->failedJobCount();
+            } catch (\Throwable $e) {
+                $this->error(sprintf(
+                    'Failed jobs cannot be read from the "%s" database connection (queue.failed.database): %s',
+                    config('queue.failed.database') ?? config('database.default'),
+                    $e->getMessage()
+                ));
 
-            return false;
+                return false;
+            }
         }
 
         // Check that mapping classes exist.
@@ -210,8 +227,9 @@ class MigrationCommand extends Command
         }
 
         // An after job that does not exist would otherwise be skipped without
-        // a word, after every table has already been migrated.
-        foreach ((array) $this->afterJobs as $job) {
+        // a word, after every table has already been migrated. Only --all
+        // runs after jobs, so a single-table run does not check them.
+        foreach ($this->migratingAll ? (array) $this->afterJobs : [] as $job) {
             if (! is_string($job) || ! class_exists($job)) {
                 $this->error(sprintf('The after job "%s" is not a valid class.', is_string($job) ? $job : get_debug_type($job)));
 
@@ -237,12 +255,9 @@ class MigrationCommand extends Command
             return Command::FAILURE;
         }
 
-        if (! $this->verifyEnvironment()) {
-            return Command::FAILURE;
-        }
-
         // Artisan resolves a command once and reuses it, so per-run state has
-        // to be cleared rather than assumed fresh.
+        // to be cleared rather than assumed fresh. Read before verifying the
+        // environment, which checks only what this kind of run will use.
         $this->plan = [];
         $this->startedAt = microtime(true);
         $this->runSynchronously = (bool) $this->option('sync');
@@ -255,6 +270,18 @@ class MigrationCommand extends Command
         $table = Arr::get($args, 'table', null);
         $all = (bool) Arr::get($opts, 'all', false);
         $group = (int) Arr::get($opts, 'group', 0);
+
+        // A table argument wins over --all, as the dispatch below does. A
+        // single table runs in process unless --queue, and --sync keeps a
+        // --queue run in process too (see migrateTable()).
+        $this->migratingAll = empty($table);
+        $this->waitsOnQueue = ! $this->dryRun && $this->shouldWait(
+            $this->migratingAll ? null : ! $this->option('queue') || $this->runSynchronously
+        );
+
+        if (! $this->verifyEnvironment()) {
+            return Command::FAILURE;
+        }
 
         if ($table === null && $all === false) {
             $this->error('Specify a table or choose to migrate all tables.');
@@ -861,10 +888,11 @@ class MigrationCommand extends Command
             return $succeeded;
         }
 
-        // A table run in process by default (no --queue) that could not be
-        // planned stops at its error. A --queue run still reports, because
-        // its wait can fail after the table was dispatched.
-        if ($sync && ! $succeeded) {
+        // A table that could not be planned stops at its error, with no
+        // summary of the nothing that moved. A --queue run that was planned
+        // still reports, because its wait can fail after the table was
+        // dispatched.
+        if (! $succeeded && ($sync || $this->plan === [])) {
             return false;
         }
 
