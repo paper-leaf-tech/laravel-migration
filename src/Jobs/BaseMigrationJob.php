@@ -39,6 +39,22 @@ class BaseMigrationJob implements ShouldQueue
      */
     protected ?BulkWriter $writer = null;
 
+    /**
+     * Whether handle() runs the whole chunk in one transaction.
+     *
+     * BulkWriter is insert-only, so a chunk that fails partway and is retried,
+     * or that outlives the queue's retry_after and is picked up by a second
+     * worker, would write its already-written rows again. The transaction
+     * makes a failed chunk leave nothing behind.
+     *
+     * It covers writes on the connection this job's writer targets, and
+     * nothing else: writes on other connections, and side effects such as
+     * mail or dispatched jobs, are not rolled back. The cost is a single
+     * transaction held open for the length of the chunk, with its locks.
+     * Set this to false to run the chunk without one.
+     */
+    protected bool $transactional = true;
+
     public function setQuery(string $query): static
     {
         $this->query = $query;
@@ -63,6 +79,18 @@ class BaseMigrationJob implements ShouldQueue
      * @return void
      */
     public function handle(): void
+    {
+        if (! $this->transactional) {
+            $this->runChunk();
+
+            return;
+        }
+
+        // Rolls back and rethrows on failure, so the queue still records it.
+        $this->writer()->getConnection()->transaction($this->runChunk(...));
+    }
+
+    protected function runChunk(): void
     {
         $this->handleChunk($this->fetchChunk());
 
