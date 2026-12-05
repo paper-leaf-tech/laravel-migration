@@ -3,7 +3,7 @@
 [![Tests](https://img.shields.io/github/actions/workflow/status/paper-leaf-tech/laravel-migration/tests.yml?branch=main&label=tests)](https://github.com/paper-leaf-tech/laravel-migration/actions/workflows/tests.yml)
 [![Latest version](https://img.shields.io/packagist/v/paper-leaf-tech/laravel-migration)](https://packagist.org/packages/paper-leaf-tech/laravel-migration)
 [![Total downloads](https://img.shields.io/packagist/dt/paper-leaf-tech/laravel-migration)](https://packagist.org/packages/paper-leaf-tech/laravel-migration)
-[![PHP version](https://img.shields.io/packagist/php-v/paper-leaf-tech/laravel-migration)](https://packagist.org/packages/paper-leaf-tech/laravel-migration)
+[![PHP version](https://img.shields.io/packagist/dependency-v/paper-leaf-tech/laravel-migration/php)](https://packagist.org/packages/paper-leaf-tech/laravel-migration)
 [![License](https://img.shields.io/packagist/l/paper-leaf-tech/laravel-migration)](LICENSE.md)
 
 A Laravel package to simplify the process of running repeatable data migrations and tracking migrated records. This package provides developer-friendly commands and utilities to help manage migration logic with safety and traceability.
