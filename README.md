@@ -42,8 +42,10 @@ Every identifier in the chunk SQL is quoted by the source connection's own query
 
 | Source driver | `'legacy.user_account'` means |
 | --- | --- |
-| PostgreSQL, SQLite, SQL Server | Table `user_account` in schema (or attached database) `legacy`. |
+| PostgreSQL, SQLite, SQL Server | Table `user_account` in schema (or attached database) `legacy`. On SQLite, Laravel 12 or later only. |
 | MySQL, MariaDB | One table literally named `legacy.user_account`, as in every earlier version. |
+
+On SQLite, reading `legacy.user_account` as a table in the attached database `legacy` needs Laravel 12 or later. Laravel 11's SQLite schema grammar rewrites the name to `legacy__user_account` and looks for that in the main database, so the table is reported as not found.
 
 The MySQL reading is kept for compatibility with legacy tables that have a dot in their name. From Laravel 12 the framework's schema builder reads every dotted name as `schema.table`, MySQL and MariaDB included, so such a table could not be inspected and the package built invalid SQL for it. The package now reads these tables' columns and indexes itself, so a dotted name stays one table on Laravel 11, 12 and 13. A schema qualifier is not part of the alias prefix: on PostgreSQL, `legacy.user_account`'s columns are aliased `U_A_*`.
 
@@ -351,7 +353,7 @@ The suite runs against in-memory SQLite via `orchestra/testbench`; no applicatio
 
 ### Integration tests
 
-Three further test classes run against real servers. Each is skipped unless its environment variables are set, so `composer test` still needs nothing but SQLite.
+Three further test classes run against real servers. Each is skipped unless its environment variables are set, so `composer test` still needs nothing but SQLite. On Laravel 11, four more tests in `CrossDriverQuotingTest` are skipped as well: they read a schema-qualified table from an attached SQLite database, which needs Laravel 12 or later (see [Source and destination databases](#-source-and-destination-databases)). How many tests skip therefore depends on the Laravel version and on which variables are set.
 
 | Test | Variables | Notes |
 | --- | --- | --- |
