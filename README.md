@@ -263,7 +263,7 @@ Two things worth knowing:
 
 Chunk composition differs from versions before `1.1.0`. Upgrade between full migration runs, not partway through one.
 
-**A source table that cannot be found stops the run before anything is dispatched.** The columns of the table, and of every joined table, are read before any chunk is planned. If one has no columns, or cannot be inspected, the command reports `Table "X" was not found on connection "Y", has no columns, or could not be inspected (see the log).` and exits non-zero. The schema is read once per table per run and is not cached between runs, so creating the table (or restoring the source) and running again works without clearing anything.
+**A source table that cannot be found stops the run before anything is dispatched.** The columns of the table, and of every joined table, are read before any chunk is planned. If one has no columns, or cannot be inspected, the command reports `Table "X" was not found on connection "Y", has no columns, or could not be inspected (see the log).`, followed by the inspection error when reading the schema threw one, and exits non-zero. The schema is read once per table per run and is not cached between runs, so creating the table (or restoring the source) and running again works without clearing anything.
 
 **Chunks are planned in the command process, not in a queued job.** Planning a large table takes longer than a worker's `--timeout` and longer than the connection's `retry_after`, and a released planning job re-dispatches chunks it had already dispatched — migrating those rows twice. Planning in the command removes that failure mode, and lets the command report row and job counts per table as it goes. Chunk jobs themselves are pushed to the queue in bulk: one multi-row insert per 500 jobs for the database driver, one pipelined transaction for Redis.
 
@@ -279,7 +279,25 @@ A job can opt out by overriding the property:
 protected bool $transactional = false;
 ```
 
-The chunk then runs without a transaction, as it did before 2.4.0, and a retry after a partial failure is the job's own problem.
+The chunk then runs without a transaction, as it did before 3.0.0, and a retry after a partial failure is the job's own problem: make its writes safe to repeat. Opting out does not change anything for writes on another connection, which the transaction never covered.
+
+Three kinds of job behave differently inside the transaction:
+
+- **A job that catches a failed statement and carries on, on a PostgreSQL destination.** PostgreSQL aborts the whole transaction when a statement fails, even if the job catches the exception, so every later statement in the chunk fails with SQLSTATE `25P02` ("current transaction is aborted") and the chunk fails. Run the statement that may fail in a nested transaction on the writer's connection, which Laravel issues as a savepoint: a failure then rolls back to the savepoint and the chunk carries on.
+
+  ```php
+  try {
+      $this->writer()->getConnection()->transaction(
+          fn () => $this->writer()->getConnection()->table('users')->insert($row)
+      );
+  } catch (QueryException $e) {
+      // Skip the row; the chunk's transaction is still usable.
+  }
+  ```
+
+  `DB::transaction()` does the same when the writer uses the default connection. The statement has to run inside the closure: a row buffered with `add()` is written at the chunk's flush, outside it. Alternatively, opt out of the transaction.
+- **A job that runs DDL on a MySQL or MariaDB destination.** `CREATE`, `ALTER`, `DROP`, `TRUNCATE` and similar statements commit the open transaction implicitly. The rows written so far are then committed, the chunk's closing commit fails with "There is no active transaction", and the job fails, so its retry writes those rows again. Such a job should opt out.
+- **A job whose rows must be visible to other connections before the chunk ends.** Nothing is visible outside the transaction until it commits. Such a job should opt out.
 
 ## 🚨 When jobs fail
 
@@ -289,11 +307,11 @@ While it waits for a group to drain, the command watches `failed_jobs` for the m
 2 job(s) failed on the "migrations" queue. Inspect them with `php artisan queue:failed`.
 ```
 
-Without a `failed_jobs` table there is nothing to watch, and failures are invisible — a migration can lose thousands of chunks and still look like it succeeded. Run `php artisan make:queue-failed-table` if your app has no such table. A failed-jobs connection that is configured but cannot be read (`queue.failed.database`) is reported before the run starts rather than treated as zero failures.
+Without a `failed_jobs` table there is nothing to watch, and failures are invisible — a migration can lose thousands of chunks and still look like it succeeded. Run `php artisan make:queue-failed-table` if your app has no such table. A failed-jobs connection that is configured but cannot be read (`queue.failed.database`) is reported before a run that will wait on the queue starts, rather than treated as zero failures. A run that does not wait (`--sync`, `--no-wait`, `--dry-run`, or a single table run without `--queue`) never reads it and does not check it.
 
 **Stall warning.** If the queue's depth has not changed for five minutes while the command waits, it prints `The "migrations" queue on the "redis" connection has not changed in 5 minutes. No worker appears to be processing it, or a single job is running long. Still waiting.` and keeps waiting. It warns once per stalled stretch, and again only if the depth changes and then stalls again. The count includes delayed and reserved jobs on that queue, so a count that never reaches zero can also mean something other than this migration is on it.
 
-An after-job whose class does not exist is rejected before the run starts, and an after-job that fails makes the command exit non-zero instead of being passed over. Every class in `table_job_mapping` must extend `PaperleafTech\LaravelMigration\Jobs\BaseMigrationJob`; one that does not is rejected before the run starts.
+An after-job whose class does not exist is rejected before an `--all` run starts (only `--all` runs after-jobs), and an after-job that fails makes the command exit non-zero instead of being passed over. Every class in `table_job_mapping` must extend `PaperleafTech\LaravelMigration\Jobs\BaseMigrationJob`; one that does not is rejected before the run starts.
 
 ## 🤖 For AI agents
 
