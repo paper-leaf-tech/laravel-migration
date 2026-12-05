@@ -7,6 +7,7 @@ use Illuminate\Console\View\Components\Factory;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Str;
+use PaperleafTech\LaravelMigration\Tests\Fixtures\InstantQueueCommand;
 use PaperleafTech\LaravelMigration\Tests\Fixtures\NoopAfterJob;
 use PaperleafTech\LaravelMigration\Tests\Fixtures\ScriptedQueueCommand;
 use PaperleafTech\LaravelMigration\Tests\Fixtures\StallClockCommand;
@@ -59,7 +60,7 @@ class SilentFailureTest extends TestCase
             }
         };
 
-        $command = $this->makeCommand(ScriptedQueueCommand::class);
+        $command = $this->makeCommand(InstantQueueCommand::class);
 
         $this->assertFalse($command->migrateAllTables());
         $this->assertStringContainsString('1 job(s) failed', $this->output->fetch());
@@ -74,7 +75,7 @@ class SilentFailureTest extends TestCase
 
         ScriptedQueueCommand::$queueCounts = [1, 0];
 
-        $this->assertTrue($this->makeCommand(ScriptedQueueCommand::class)->migrateAllTables());
+        $this->assertTrue($this->makeCommand(InstantQueueCommand::class)->migrateAllTables());
     }
 
     public function test_an_error_other_than_a_missing_table_is_not_swallowed_when_counting_failures(): void
@@ -124,6 +125,23 @@ class SilentFailureTest extends TestCase
         $command->awaitQueue($command->getOutput()->createProgressBar(1), 3);
 
         $this->assertStringNotContainsString('No worker appears', $this->output->fetch());
+    }
+
+    public function test_a_misconfigured_failed_jobs_connection_fails_up_front(): void
+    {
+        config(['queue.failed.database' => 'no_such_connection']);
+
+        $command = $this->makeCommand(InstantQueueCommand::class);
+
+        $this->assertFalse($command->verifyEnvironment());
+        $this->assertStringContainsString('no_such_connection', $this->output->fetch());
+    }
+
+    public function test_a_missing_failed_jobs_table_does_not_fail_verification(): void
+    {
+        Schema::connection('testing')->drop('failed_jobs');
+
+        $this->assertTrue($this->makeCommand(InstantQueueCommand::class)->verifyEnvironment());
     }
 
     private function makeCommand(string $class): ScriptedQueueCommand

@@ -148,6 +148,19 @@ class MigrationCommand extends Command
             return false;
         }
 
+        // Counting failures happens mid-run, after chunks are dispatched. A
+        // broken failed-jobs connection is cheaper to find out about now.
+        try {
+            $this->failedJobCount();
+        } catch (\Throwable $e) {
+            $this->error(sprintf(
+                'Failed jobs cannot be read from the "%s" database connection (queue.failed.database): %s',
+                config('queue.failed.database') ?? config('database.default'),
+                $e->getMessage()
+            ));
+            return false;
+        }
+
         // Check that mapping classes exist.
         foreach ($this->mapping as $table => $job) {
             $class = is_array($job) ? ($job['job'] ?? null) : $job;
@@ -469,10 +482,10 @@ class MigrationCommand extends Command
                 $warnedStall = true;
                 $this->newLine();
                 $this->warn(sprintf(
-                    'The queue has not moved for %d minutes. No worker appears to be processing the "%s" queue on the "%s" connection. Still waiting.',
-                    intdiv(static::STALL_WARNING_SECONDS, 60),
+                    'The "%s" queue on the "%s" connection has not changed in %d minutes. No worker appears to be processing it, or a single job is running long. Still waiting.',
                     $this->queueName,
-                    $this->queueConnection
+                    $this->queueConnection,
+                    intdiv(static::STALL_WARNING_SECONDS, 60)
                 ));
             }
 
