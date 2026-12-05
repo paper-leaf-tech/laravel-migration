@@ -23,6 +23,14 @@ class FailingWriteJob extends BaseMigrationJob
         return $this;
     }
 
+    /**
+     * Whether handle() would wrap this job's chunk in a transaction.
+     */
+    public function wouldRunInTransaction(): bool
+    {
+        return $this->runsInTransaction();
+    }
+
     protected function writer(): BulkWriter
     {
         return $this->writer ??= new BulkWriter($this->destination);

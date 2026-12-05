@@ -269,7 +269,16 @@ Chunk composition differs from versions before `1.1.0`. Upgrade between full mig
 
 ## 🔁 Chunk transactions and retries
 
-Each chunk job runs inside one database transaction, on the connection its writer targets (the application's default connection unless the job overrides `writer()`). The writer is insert-only, so a chunk that failed partway and was retried would otherwise write the rows it had already written a second time. With the transaction, a failed or killed attempt leaves nothing behind and the retry starts clean.
+Each chunk job runs inside one database transaction, on the connection its writer targets (the application's default connection unless the job overrides `writer()`), unless that connection is SQLite. The writer is insert-only, so a chunk that failed partway and was retried would otherwise write the rows it had already written a second time. With the transaction, a failed or killed attempt leaves nothing behind and the retry starts clean.
+
+**SQLite destinations run without the transaction by default.** SQLite has one writer lock for the whole database, so a transaction held for a whole chunk makes every other worker writing to that database wait for it, and fail with "database is locked" once its busy timeout runs out. With more than one worker that is worse than the duplicate rows the transaction guards against, so on SQLite a retry after a partial failure writes the rows that had already been written again. A job that wants the transaction on SQLite anyway, for example because a single worker runs the migration, overrides the method that makes the decision:
+
+```php
+protected function runsInTransaction(): bool
+{
+    return $this->transactional;
+}
+```
 
 The transaction does not make a chunk exactly-once in every case. If a second worker picks the chunk up while the first is still running it, which happens when the first runs longer than the queue connection's `retry_after`, both attempts run to completion and both commit, and the rows are written twice. The transaction also covers only writes on the writer's connection: writes on other connections, and side effects such as mail or dispatched jobs, are not rolled back. The cost is one transaction held open, with its locks, for the length of the chunk.
 
@@ -279,7 +288,7 @@ A job can opt out by overriding the property:
 protected bool $transactional = false;
 ```
 
-The chunk then runs without a transaction, as it did before 3.0.0, and a retry after a partial failure is the job's own problem: make its writes safe to repeat. Opting out does not change anything for writes on another connection, which the transaction never covered.
+The chunk then runs without a transaction on every driver, as it did before 3.0.0, and a retry after a partial failure is the job's own problem: make its writes safe to repeat. Opting out does not change anything for writes on another connection, which the transaction never covered. Whether a chunk runs in the transaction is decided by `runsInTransaction()`: false when `$transactional` is false or the writer's connection is SQLite, true otherwise.
 
 Three kinds of job behave differently inside the transaction:
 

@@ -54,6 +54,10 @@ class BaseMigrationJob implements ShouldQueue
      * mail or dispatched jobs, are not rolled back. The cost is a single
      * transaction held open for the length of the chunk, with its locks.
      * Set this to false to run the chunk without one.
+     *
+     * True does not mean every chunk gets one: on a SQLite writer the
+     * transaction is off by default. See runsInTransaction(), which makes
+     * the decision.
      */
     protected bool $transactional = true;
 
@@ -83,7 +87,7 @@ class BaseMigrationJob implements ShouldQueue
      */
     public function handle(): void
     {
-        if (! $this->transactional) {
+        if (! $this->runsInTransaction()) {
             $this->runChunk();
 
             return;
@@ -91,6 +95,35 @@ class BaseMigrationJob implements ShouldQueue
 
         // Rolls back and rethrows on failure, so the queue still records it.
         $this->writer()->getConnection()->transaction($this->runChunk(...));
+    }
+
+    /**
+     * Whether handle() wraps this chunk in a transaction on the writer's
+     * connection.
+     *
+     * False when $transactional is false, and false when the writer's
+     * connection is SQLite. SQLite has a single writer lock for the whole
+     * database, so a transaction held for a whole chunk makes every other
+     * worker writing to that database wait for it, and fail with "database
+     * is locked" once its busy timeout runs out. Under concurrent workers
+     * that is worse than the duplicate rows the transaction guards against.
+     * Every other driver gets the transaction unless the job opts out.
+     *
+     * A job that wants the transaction on SQLite anyway, for example because
+     * a single worker runs the migration, overrides this:
+     *
+     *     protected function runsInTransaction(): bool
+     *     {
+     *         return $this->transactional;
+     *     }
+     */
+    protected function runsInTransaction(): bool
+    {
+        if (! $this->transactional) {
+            return false;
+        }
+
+        return $this->writer()->getConnection()->getDriverName() !== 'sqlite';
     }
 
     protected function runChunk(): void

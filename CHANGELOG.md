@@ -4,19 +4,20 @@ All notable changes to `laravel-migration` will be documented in this file
 
 ## 3.0.0
 
-Chunk jobs now run in a transaction, the command's checks and error reporting
-were tightened, and the package is tested against real MySQL, MariaDB,
-PostgreSQL and Redis. Read the breaking changes before upgrading if your jobs
-catch failed statements, run DDL, or rely on their rows being visible before
-the chunk ends, or if you extend `MigrationCommand` or use
-`MigrationJobSpawner` directly.
+Chunk jobs now run in a transaction (except on SQLite destinations), the
+command's checks and error reporting were tightened, and the package is tested
+against real MySQL, MariaDB, PostgreSQL and Redis. Read the breaking changes
+before upgrading if your jobs catch failed statements, run DDL, or rely on
+their rows being visible before the chunk ends, or if you extend
+`MigrationCommand` or use `MigrationJobSpawner` directly.
 
 ### Breaking changes
 
-- **Chunk jobs are transactional by default.** Each chunk runs in one transaction on its writer's connection; see "Chunk transactions and retries" in the README. A job that cannot run inside one, or that needs its rows visible to other connections before the chunk ends, can opt out with `protected bool $transactional = false;` and make its writes safe to repeat. Writes on other connections are not covered by the transaction, with or without the opt-out. Three cases fail where they did not before:
+- **Chunk jobs are transactional by default, except on a SQLite destination.** Each chunk runs in one transaction on its writer's connection; see "Chunk transactions and retries" in the README. A SQLite writer gets no transaction by default: SQLite has one writer lock for the whole database, so a chunk-long transaction makes concurrent workers wait and fail with "database is locked", which is worse than the duplicate rows the transaction guards against. A job that wants the transaction on SQLite anyway (a single worker, say) overrides `runsInTransaction()` to return `$this->transactional`. A job that cannot run inside one, or that needs its rows visible to other connections before the chunk ends, can opt out with `protected bool $transactional = false;` and make its writes safe to repeat. Writes on other connections are not covered by the transaction, with or without the opt-out. Three cases fail where they did not before:
   - **PostgreSQL destination, a job that catches a failed statement and carries on.** PostgreSQL aborts the transaction when a statement fails, even if the job catches the exception, so every later statement in the chunk fails with SQLSTATE `25P02` and the chunk fails. Run the risky statement in a nested transaction on the writer's connection (`$this->writer()->getConnection()->transaction(...)`, or `DB::transaction(...)` when the writer uses the default connection), which Laravel issues as a savepoint, so a failure rolls back only that statement; or opt out.
   - **MySQL or MariaDB destination, a job that runs DDL inside a chunk.** DDL commits the open transaction implicitly, so the closing commit fails with "There is no active transaction" after the rows were already committed, the job fails, and its retry writes them again. Such a job should opt out.
   - **A job that relies on its rows being visible to other connections before the chunk ends.** They are not visible until the transaction commits. Such a job should opt out.
+- **`BaseMigrationJob` has a new protected method, `runsInTransaction(): bool`,** which decides whether `handle()` opens the chunk transaction. A job that already declares a method of that name must make it compatible.
 - **Mapped job classes must extend `BaseMigrationJob`.** The generated stub already does; it no longer implements `MigrationJobInterface`, which is now documented as optional.
 - **Queue support is judged by driver.** Only `database` and `redis` drivers are accepted, whatever the connection is called. A connection that was accepted only because it was named `redis` or `database` is now rejected.
 - **The source schema is no longer cached across runs.** There is one schema read per table per run, and nothing is written to the application cache. Entries 2.3.0 left under `laravel-migration:schema:*` are no longer read and can be cleared.
@@ -45,7 +46,6 @@ the chunk ends, or if you extend `MigrationCommand` or use
 
 ### Added
 
-- Each chunk job runs in a database transaction on its writer's connection, so a failed or killed attempt leaves nothing behind and the retry starts clean. It does not prevent duplicates when a second worker takes a chunk while the first is still running past the queue connection's `retry_after`: both then commit. A job that cannot run in one can opt out with `protected bool $transactional = false;` and make its writes safe to repeat; see the breaking changes above and "Chunk transactions and retries" in the README.
 - A warning, once per stalled stretch, when the queue depth has not changed for five minutes while the command waits. The wait continues.
 - Mapped job classes are validated before a run: each must exist and extend `BaseMigrationJob`.
 - GitHub Actions: the suite runs on PHP 8.2 to 8.6 against Laravel 11, 12 and 13, plus a lowest-dependencies run on Laravel 11, and an integration job on PHP 8.5 against MariaDB, MySQL, PostgreSQL and Redis (phpredis and predis). It runs on pushes to `main` and on pull requests, cancels a run a newer push supersedes, and checks formatting with Pint pinned to an exact version.
@@ -54,6 +54,7 @@ the chunk ends, or if you extend `MigrationCommand` or use
 
 ### Changed
 
+- Each chunk job runs in a database transaction on its writer's connection, so a failed or killed attempt leaves nothing behind and the retry starts clean. It does not prevent duplicates when a second worker takes a chunk while the first is still running past the queue connection's `retry_after`: both then commit. On a SQLite writer the transaction is off by default, because SQLite's single database-wide writer lock makes a chunk-long transaction block concurrent workers until they fail with "database is locked"; override `runsInTransaction()` to turn it on. A job that cannot run in one can opt out with `protected bool $transactional = false;` and make its writes safe to repeat; see the breaking changes above and "Chunk transactions and retries" in the README.
 - The package description in `composer.json` now says what the package does.
 - `MigrationJobSpawner` is marked `@internal`.
 

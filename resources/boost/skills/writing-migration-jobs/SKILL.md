@@ -138,12 +138,26 @@ A level whose ids are needed downstream still has to be written explicitly with
 The writer is insert-only. It assumes each run starts from a fresh destination,
 which is what makes a legacy id enough to identify a row.
 
-## Each chunk runs in a transaction
+## Each chunk runs in a transaction, except on SQLite
 
 `handle()` wraps the chunk, including the final flush of buffered writes, in one
 transaction on the writer's connection. The writer is insert-only, so without
 it a chunk that failed partway and was retried would write its first rows
 twice; with it, a failed or killed attempt leaves nothing behind.
+
+On a SQLite writer the transaction is off by default. SQLite has one writer
+lock for the whole database, so a chunk-long transaction makes every other
+worker writing to it wait, and fail with "database is locked" once its busy
+timeout runs out, which is worse than the duplicates the transaction prevents.
+A job that wants it on SQLite anyway, such as one run by a single worker,
+overrides the method that decides:
+
+```php
+protected function runsInTransaction(): bool
+{
+    return $this->transactional;
+}
+```
 
 It covers only writes on that connection. Writes on another connection, and
 side effects such as mail or dispatched jobs, are not rolled back. It also does
