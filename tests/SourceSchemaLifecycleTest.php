@@ -1,0 +1,174 @@
+<?php
+
+namespace PaperleafTech\LaravelMigration\Tests;
+
+use Illuminate\Database\Query\Builder;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
+use InvalidArgumentException;
+use LogicException;
+use PaperleafTech\LaravelMigration\Commands\MigrationCommand;
+use PaperleafTech\LaravelMigration\Jobs\MigrationJobSpawner;
+use PaperleafTech\LaravelMigration\Tests\Fixtures\RecordingJob;
+
+class SourceSchemaLifecycleTest extends TestCase
+{
+    protected function defineEnvironment($app): void
+    {
+        parent::defineEnvironment($app);
+
+        $app['config']->set('laravel-migration.table_job_mapping', ['USERS' => RecordingJob::class]);
+        // A persistent store, so a schema wrongly written to the cache would
+        // survive between runs the way it does in production.
+        $app['config']->set('cache.default', 'file');
+    }
+
+    protected function setUp(): void
+    {
+        parent::setUp();
+
+        RecordingJob::reset();
+        cache()->flush();
+        $this->createJobsTable();
+    }
+
+    protected function tearDown(): void
+    {
+        cache()->flush();
+
+        parent::tearDown();
+    }
+
+    public function test_a_missing_source_table_is_a_command_error_and_the_next_run_still_chunks_by_key(): void
+    {
+        $this->artisan('migration:run', ['table' => 'USERS', '--sync' => true])
+            ->expectsOutputToContain('Table "USERS" was not found on connection "migration", or has no columns.')
+            ->assertFailed();
+
+        Schema::connection('migration')->create('USERS', function ($table) {
+            $table->integer('ID')->primary();
+            $table->string('FNAME');
+        });
+
+        DB::connection('migration')->table('USERS')->insert([
+            ['ID' => 1, 'FNAME' => 'a'],
+            ['ID' => 2, 'FNAME' => 'b'],
+            ['ID' => 3, 'FNAME' => 'c'],
+        ]);
+
+        $this->artisan('migration:run', ['table' => 'USERS', '--sync' => true, '--chunk-size' => 2])
+            ->assertSuccessful();
+
+        $ids = array_map(fn (object $item): int => $item->U_ID, RecordingJob::$items);
+        sort($ids);
+
+        $this->assertSame([1, 2, 3], $ids);
+
+        $spawner = $this->spawner('USERS', 2);
+
+        // Keyset chunking produces one boundary per chunk and counts distinct
+        // keys; the unordered fallback would have no boundaries at all.
+        $this->assertSame(2, $spawner->jobCount);
+        $this->assertSame(3, $spawner->totalCount);
+        $this->assertNotNull($this->property($spawner, 'keyColumn'));
+    }
+
+    public function test_a_missing_joined_table_is_named_in_the_error(): void
+    {
+        Schema::connection('migration')->create('USERS', function ($table) {
+            $table->integer('ID')->primary();
+        });
+
+        $this->expectException(InvalidArgumentException::class);
+        $this->expectExceptionMessage('Table "COMPANIES" was not found on connection "migration", or has no columns.');
+
+        $this->spawner('USERS', 100, [[
+            'table' => 'COMPANIES',
+            'first' => 'USERS.ID',
+            'second' => 'COMPANIES.ID',
+        ]]);
+    }
+
+    public function test_a_schema_change_between_spawners_is_picked_up(): void
+    {
+        Schema::connection('migration')->create('USERS', function ($table) {
+            $table->integer('ID');
+            $table->string('FNAME');
+        });
+
+        $this->assertNull($this->property($this->spawner('USERS'), 'keyColumn'));
+
+        Schema::connection('migration')->table('USERS', function ($table) {
+            $table->primary('ID');
+        });
+
+        $this->assertSame('ID', $this->property($this->spawner('USERS'), 'keyColumn'));
+    }
+
+    public function test_schema_is_not_written_to_the_application_cache(): void
+    {
+        Schema::connection('migration')->create('USERS', function ($table) {
+            $table->integer('ID')->primary();
+        });
+
+        $this->spawner('USERS');
+
+        $this->assertFalse(cache()->has('laravel-migration:schema:migration:USERS:indexes'));
+        $this->assertFalse(cache()->has('laravel-migration:schema:migration:USERS:columns'));
+    }
+
+    public function test_a_bound_constraint_is_refused_rather_than_silently_dropped(): void
+    {
+        Schema::connection('migration')->create('USERS', function ($table) {
+            $table->integer('ID');
+        });
+
+        // No primary key, so the offset fallback runs its count with real
+        // bindings and then builds chunk queries that carry them. A chunk
+        // query is only built when there is at least one row.
+        DB::connection('migration')->table('USERS')->insert(['ID' => 1]);
+
+        $spawner = new class(
+            RecordingJob::class,
+            'migration',
+            'USERS',
+            MigrationCommand::getTableNameExpression('USERS'),
+            [],
+            [],
+            100,
+            true,
+        ) extends MigrationJobSpawner {
+            protected function applyConstraints(Builder $query): void
+            {
+                $query->where('ID', '>', 0);
+            }
+        };
+
+        $this->expectException(LogicException::class);
+        $this->expectExceptionMessage('without their bindings');
+
+        $spawner->handle();
+    }
+
+    private function spawner(string $table, int $chunkSize = 100, array $joins = []): MigrationJobSpawner
+    {
+        return new MigrationJobSpawner(
+            RecordingJob::class,
+            'migration',
+            $table,
+            MigrationCommand::getTableNameExpression($table),
+            [],
+            $joins,
+            $chunkSize,
+            true,
+        );
+    }
+
+    private function property(object $object, string $name): mixed
+    {
+        $property = new \ReflectionProperty(MigrationJobSpawner::class, $name);
+        $property->setAccessible(true);
+
+        return $property->getValue($object);
+    }
+}

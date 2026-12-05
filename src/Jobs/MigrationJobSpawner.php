@@ -59,6 +59,17 @@ class MigrationJobSpawner implements ShouldQueue
      */
     protected ?array $boundaries = null;
 
+    /**
+     * Schema read from the source, keyed by kind then table. Held on the
+     * instance rather than in the application cache: a cached result outlives
+     * the run that read it, so an empty list read before the table existed (or
+     * a schema the legacy owner has since changed) would silently downgrade
+     * every later run to unordered offset chunking.
+     *
+     * @var array<string, array<string, array<int, array<string, mixed>>>>
+     */
+    protected array $schemaMemo = [];
+
     public function __construct(
         protected string $job_class,
         protected string $conn,
@@ -75,6 +86,11 @@ class MigrationJobSpawner implements ShouldQueue
         // Fail on a bad alias_case here, in the command, rather than once per
         // chunk when handle() builds the select.
         $this->identifiers()->aliasCase();
+
+        // Before any count or boundary query, so a typo or a table that has
+        // not been restored yet is a command error rather than a raw
+        // QueryException.
+        $this->assertTablesExist();
 
         $this->primaryKeyColumns = $this->resolvePrimaryKeyColumns();
         $this->keyColumn = $this->resolveKeyColumn();
@@ -204,6 +220,16 @@ class MigrationJobSpawner implements ShouldQueue
         $pending = [];
 
         foreach ($queries as $query) {
+            // toSql() below ships the SQL without its bindings, so a bound
+            // value would be dropped and the chunk would silently match the
+            // wrong rows. Constraints must be raw, inlined predicates.
+            if ($query->getBindings() !== []) {
+                throw new \LogicException(
+                    'Chunk queries are shipped as SQL without their bindings, so a bound value would be silently lost. '
+                    .'Express constraints as raw predicates with the values inlined.'
+                );
+            }
+
             $migration_job = (new $this->job_class)
                 ->setQuery($query->toSql())
                 ->setConnection($this->conn)
@@ -339,7 +365,7 @@ class MigrationJobSpawner implements ShouldQueue
     }
 
     /**
-     * The source table's columns, read once per table per cache lifetime.
+     * The source table's columns, read once per table per spawner instance.
      *
      * The constructor needs column types to pick a key column and handle()
      * needs column names to build the select, so both go through here rather
@@ -355,7 +381,7 @@ class MigrationJobSpawner implements ShouldQueue
     }
 
     /**
-     * The source table's indexes, read once per table per cache lifetime.
+     * The source table's indexes, read once per table per spawner instance.
      *
      * @return array<int, array<string, mixed>>
      */
@@ -367,25 +393,51 @@ class MigrationJobSpawner implements ShouldQueue
     }
 
     /**
-     * Cache one piece of schema for a source table.
+     * Read one piece of schema for a source table, at most once per kind per
+     * table for the life of this instance.
      *
-     * Source databases are being read out of, not written to, so the schema is
-     * treated as fixed for the life of the cache. Clear the cache if the legacy
-     * schema changes mid-project.
+     * A failed inspection is memoised as empty too, so it is logged once
+     * rather than once per caller.
      *
      * @param  \Closure(): array<int, array<string, mixed>>  $callback
      * @return array<int, array<string, mixed>>
      */
     protected function rememberSchema(string $table, string $kind, \Closure $callback): array
     {
-        $key = "laravel-migration:schema:{$this->conn}:{$table}:{$kind}";
+        if (isset($this->schemaMemo[$kind]) && array_key_exists($table, $this->schemaMemo[$kind])) {
+            return $this->schemaMemo[$kind][$table];
+        }
 
         try {
-            return cache()->rememberForever($key, $callback);
+            $schema = $callback();
         } catch (\Throwable $e) {
             $this->warn("could not inspect {$kind}", $e);
 
-            return [];
+            $schema = [];
+        }
+
+        return $this->schemaMemo[$kind][$table] = $schema;
+    }
+
+    /**
+     * Fail when the base table or a joined table cannot be seen on the source
+     * connection.
+     *
+     * Schema::hasTable() is avoided because on MySQL it resolves a dotted
+     * name differently from SourceIdentifiers. A table with no columns is
+     * indistinguishable from a missing one through the schema builder, and
+     * neither can be migrated.
+     */
+    protected function assertTablesExist(): void
+    {
+        foreach (array_unique($this->selectableTables()) as $table) {
+            if ($this->sourceColumns($table) === []) {
+                throw new \InvalidArgumentException(sprintf(
+                    'Table "%s" was not found on connection "%s", or has no columns.',
+                    $table,
+                    $this->conn
+                ));
+            }
         }
     }
 
