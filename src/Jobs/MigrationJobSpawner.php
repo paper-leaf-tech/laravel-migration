@@ -40,7 +40,7 @@ class MigrationJobSpawner
     /**
      * True when the table has neither a primary key nor a non-null unique
      * index, so it is planned as one chunk job. The command reads this to warn
-     * that a large table can outlast the worker timeout.
+     * that a large table can run out of time or memory as one job.
      */
     public bool $singleChunk = false;
 
@@ -899,7 +899,7 @@ class MigrationJobSpawner
 
             if ($keyCollisions !== []) {
                 $advice[] = sprintf(
-                    '%s %s always selected, so the "columns" setting cannot remove %s; expose the other table\'s column under a different name through a source view.',
+                    '%s %s always selected, so the "columns" setting cannot remove %s; leave the other table\'s column out of "columns" if the job does not need it, or expose it under a different name through a source view.',
                     implode(', ', array_unique($keyCollisions)),
                     count(array_unique($keyCollisions)) === 1 ? 'is' : 'are',
                     count(array_unique($keyCollisions)) === 1 ? 'it' : 'them'
