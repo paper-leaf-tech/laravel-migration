@@ -42,7 +42,7 @@ class MigrationCommand extends Command
     protected $connection;
     protected $chunkSize;
     protected $mapping;
-    protected $dependancyMapping;
+    protected $dependencyMapping;
     protected $afterJobs;
 
     /**
@@ -104,12 +104,27 @@ class MigrationCommand extends Command
     {
         parent::__construct();
 
+        // Also loaded here so a command driven without handle() (verifying
+        // the environment, or waiting on a queue, from a test or another
+        // caller) starts out configured.
+        $this->loadConfiguration();
+    }
+
+    /**
+     * Read the package configuration into the command.
+     *
+     * handle() calls this on every run: Artisan resolves a command once and
+     * reuses the instance, so configuration read only at construction would
+     * miss any change made after the first run in the same process.
+     */
+    protected function loadConfiguration(): void
+    {
         $this->queueName         = config('laravel-migration.queue_name');
         $this->queueConnection   = config('laravel-migration.queue_connection');
         $this->connection        = config('laravel-migration.database_connection');
         $this->chunkSize         = config('laravel-migration.default_chunk_size');
         $this->mapping           = config('laravel-migration.table_job_mapping');
-        $this->dependancyMapping = config('laravel-migration.table_dependency_groups');
+        $this->dependencyMapping = config('laravel-migration.table_dependency_groups');
         $this->afterJobs         = config('laravel-migration.after_jobs', []);
     }
 
@@ -199,6 +214,9 @@ class MigrationCommand extends Command
         // No time limit for this command.
         set_time_limit(0);
 
+        // Before the chunk size override, which replaces the configured value.
+        $this->loadConfiguration();
+
         if (! $this->applyChunkSizeOverride()) {
             return Command::FAILURE;
         }
@@ -283,10 +301,15 @@ class MigrationCommand extends Command
     }
 
     /**
+     * @param  bool|null  $sync  Run the group's chunks in this process. Null
+     *                           follows --sync; a single table passes true
+     *                           because it runs in process unless --queue.
      * @return bool Whether every table in the group was dispatched.
      */
-    public function migrateJobGroup(array $group, ProgressBar $progressBar): bool
+    public function migrateJobGroup(array $group, ProgressBar $progressBar, ?bool $sync = null): bool
     {
+        $sync ??= $this->runSynchronously;
+
         $jobs = [];
         $jobCount = 0;
         $succeeded = true;
@@ -300,7 +323,7 @@ class MigrationCommand extends Command
                 continue;
             }
 
-            $spawnerJobInstance = $this->makeSpawner($migrationItem, $table, $this->runSynchronously);
+            $spawnerJobInstance = $this->makeSpawner($migrationItem, $table, $sync);
 
             if ($spawnerJobInstance === null) {
                 $succeeded = false;
@@ -337,7 +360,7 @@ class MigrationCommand extends Command
 
         // A synchronous run never reaches a queue, so nothing can be counted
         // from the outside. Advance as each chunk finishes instead.
-        $bar = $this->runSynchronously && $jobCount > 0
+        $bar = $sync && $jobCount > 0
             ? $this->startProgressBar($jobCount)
             : null;
 
@@ -350,7 +373,7 @@ class MigrationCommand extends Command
             $this->newLine(2);
         }
 
-        if ($this->shouldWait()) {
+        if ($this->shouldWait($sync)) {
             $succeeded = $this->awaitQueue($progressBar, $jobCount) && $succeeded;
             $this->newLine(2);
         }
@@ -399,9 +422,9 @@ class MigrationCommand extends Command
     /**
      * Whether a dispatched group should be waited on.
      */
-    protected function shouldWait(): bool
+    protected function shouldWait(?bool $sync = null): bool
     {
-        return ! $this->runSynchronously && ! $this->skipWaiting;
+        return ! ($sync ?? $this->runSynchronously) && ! $this->skipWaiting;
     }
 
     protected function chunkSizeOverride(): ?int
@@ -680,13 +703,13 @@ class MigrationCommand extends Command
         $succeeded = true;
         $progressBar = $this->output->createProgressBar(1);
 
-        if (empty($this->dependancyMapping)) {
+        if (empty($this->dependencyMapping)) {
             $this->warn('No dependency groups are configured, so --all has nothing to migrate. Populate table_dependency_groups in config/laravel-migration.php.');
         }
 
         $this->warnAboutUngroupedTables();
 
-        foreach ($this->dependancyMapping as $index => $group) {
+        foreach ($this->dependencyMapping as $index => $group) {
             if ($start_group > $index) {
                 continue; // Skip groups until we reach the current group.
             }
@@ -739,7 +762,7 @@ class MigrationCommand extends Command
      */
     protected function warnAboutUngroupedTables(): void
     {
-        $grouped = collect($this->dependancyMapping)->flatten()->all();
+        $grouped = collect($this->dependencyMapping)->flatten()->all();
 
         $ungrouped = array_values(array_diff(array_keys($this->mapping), $grouped));
 
@@ -796,55 +819,28 @@ class MigrationCommand extends Command
             return false;
         }
 
+        // A single table is a group of one. In process unless --queue, and
+        // --sync still keeps a --queue run in process, as it does for --all.
+        $succeeded = $this->migrateJobGroup(
+            [$table],
+            $this->output->createProgressBar(1),
+            $sync || $this->runSynchronously
+        );
+
         if ($this->dryRun) {
-            $spawner = $this->makeSpawner($migrationItem, $table, sync: true);
-
-            if ($spawner === null) {
-                return false;
+            if ($succeeded) {
+                $this->reportPlan();
             }
 
-            $this->plan[] = [$table, $spawner->totalCount, $spawner->jobCount];
-            $this->reportPlan();
-
-            return true;
+            return $succeeded;
         }
 
-        if ($sync) {
-            $spawner = $this->makeSpawner($migrationItem, $table, sync: true);
-
-            if ($spawner === null) {
-                return false;
-            }
-
-            $this->components->twoColumnDetail(
-                $table,
-                sprintf(
-                    '%s %s, %s',
-                    number_format($spawner->totalCount),
-                    Str::plural('row', $spawner->totalCount),
-                    $this->pluralise($spawner->jobCount, 'job')
-                )
-            );
-
-            $bar = $spawner->jobCount > 0 ? $this->startProgressBar($spawner->jobCount) : null;
-
-            $spawner->handle($bar === null ? null : fn () => $bar->advance());
-
-            if ($bar !== null) {
-                $bar->finish();
-                $this->newLine(2);
-            }
-
-            $this->plan[] = [$table, $spawner->totalCount, $spawner->jobCount];
-            $this->reportSummary();
-
-            return true;
+        // A table run in process by default (no --queue) that could not be
+        // planned stops at its error. A --queue run still reports, because
+        // its wait can fail after the table was dispatched.
+        if ($sync && ! $succeeded) {
+            return false;
         }
-
-        $group = [$table];
-        $progressBar = $this->output->createProgressBar(1);
-
-        $succeeded = $this->migrateJobGroup($group, $progressBar);
 
         $this->reportSummary();
 
