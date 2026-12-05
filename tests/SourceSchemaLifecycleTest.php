@@ -42,7 +42,7 @@ class SourceSchemaLifecycleTest extends TestCase
     public function test_a_missing_source_table_is_a_command_error_and_the_next_run_still_chunks_by_key(): void
     {
         $this->artisan('migration:run', ['table' => 'USERS', '--sync' => true])
-            ->expectsOutputToContain('Table "USERS" was not found on connection "migration", or has no columns.')
+            ->expectsOutputToContain('Table "USERS" was not found on connection "migration", has no columns, or could not be inspected (see the log).')
             ->assertFailed();
 
         Schema::connection('migration')->create('USERS', function ($table) {
@@ -80,7 +80,7 @@ class SourceSchemaLifecycleTest extends TestCase
         });
 
         $this->expectException(InvalidArgumentException::class);
-        $this->expectExceptionMessage('Table "COMPANIES" was not found on connection "migration", or has no columns.');
+        $this->expectExceptionMessage('Table "COMPANIES" was not found on connection "migration", has no columns, or could not be inspected (see the log).');
 
         $this->spawner('USERS', 100, [[
             'table' => 'COMPANIES',
@@ -148,6 +148,34 @@ class SourceSchemaLifecycleTest extends TestCase
         $this->expectExceptionMessage('without their bindings');
 
         $spawner->handle();
+    }
+
+    public function test_a_bound_constraint_is_refused_on_the_keyset_boundary_query(): void
+    {
+        Schema::connection('migration')->create('USERS', function ($table) {
+            $table->integer('ID')->primary();
+        });
+
+        DB::connection('migration')->table('USERS')->insert(['ID' => 1]);
+
+        $this->expectException(LogicException::class);
+        $this->expectExceptionMessage('without their bindings');
+
+        new class(
+            RecordingJob::class,
+            'migration',
+            'USERS',
+            MigrationCommand::getTableNameExpression('USERS'),
+            [],
+            [],
+            100,
+            true,
+        ) extends MigrationJobSpawner {
+            protected function applyConstraints(Builder $query): void
+            {
+                $query->where('ID', '>', 0);
+            }
+        };
     }
 
     private function spawner(string $table, int $chunkSize = 100, array $joins = []): MigrationJobSpawner

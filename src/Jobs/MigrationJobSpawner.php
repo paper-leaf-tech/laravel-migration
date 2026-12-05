@@ -220,18 +220,8 @@ class MigrationJobSpawner implements ShouldQueue
         $pending = [];
 
         foreach ($queries as $query) {
-            // toSql() below ships the SQL without its bindings, so a bound
-            // value would be dropped and the chunk would silently match the
-            // wrong rows. Constraints must be raw, inlined predicates.
-            if ($query->getBindings() !== []) {
-                throw new \LogicException(
-                    'Chunk queries are shipped as SQL without their bindings, so a bound value would be silently lost. '
-                    .'Express constraints as raw predicates with the values inlined.'
-                );
-            }
-
             $migration_job = (new $this->job_class)
-                ->setQuery($query->toSql())
+                ->setQuery($this->shippableSql($query))
                 ->setConnection($this->conn)
                 ->setTable($this->table);
 
@@ -256,6 +246,26 @@ class MigrationJobSpawner implements ShouldQueue
         if ($pending !== []) {
             $this->pushChunks($pending, $onChunk);
         }
+    }
+
+    /**
+     * The query's SQL, for statements that are sent without bindings.
+     *
+     * Both the chunk queries and the boundary query are shipped as bare SQL,
+     * so a bound value would be dropped and the query would silently match the
+     * wrong rows (on the boundary query, usually none, giving zero chunks).
+     * Constraints must be raw predicates with the values inlined.
+     */
+    protected function shippableSql(Builder $query): string
+    {
+        if ($query->getBindings() !== []) {
+            throw new \LogicException(
+                'Queries are shipped as SQL without their bindings, so a bound value would be silently lost. '
+                .'Express constraints as raw predicates with the values inlined.'
+            );
+        }
+
+        return $query->toSql();
     }
 
     /**
@@ -323,7 +333,7 @@ class MigrationJobSpawner implements ShouldQueue
                 .' count(*) over () as total_keys'
                 .' from (%s) as source_keys'
             .') as ordered_keys where (row_num - 1) %% %d = 0 order by row_num',
-            $keys->toSql(),
+            $this->shippableSql($keys),
             $this->chunk_size
         );
 
@@ -433,7 +443,7 @@ class MigrationJobSpawner implements ShouldQueue
         foreach (array_unique($this->selectableTables()) as $table) {
             if ($this->sourceColumns($table) === []) {
                 throw new \InvalidArgumentException(sprintf(
-                    'Table "%s" was not found on connection "%s", or has no columns.',
+                    'Table "%s" was not found on connection "%s", has no columns, or could not be inspected (see the log).',
                     $table,
                     $this->conn
                 ));

@@ -52,6 +52,7 @@ class SchemaInspectionTest extends TestCase
 
         $queries = $this->schemaQueries();
 
+        $this->assertNotEmpty($queries);
         $this->assertSame($queries, array_values(array_unique($queries)));
     }
 
