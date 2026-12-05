@@ -138,6 +138,83 @@ A level whose ids are needed downstream still has to be written explicitly with
 The writer is insert-only. It assumes each run starts from a fresh destination,
 which is what makes a legacy id enough to identify a row.
 
+## Each chunk runs in a transaction, except on SQLite
+
+`handle()` wraps the chunk, including the final flush of buffered writes, in one
+transaction on the writer's connection. The writer is insert-only, so without
+it a chunk that failed partway and was retried would write its first rows
+twice; with it, an attempt that fails or is killed before it commits leaves
+nothing behind. A job that overrides `handle()` must call `parent::handle()`,
+which opens the transaction; without it the chunk runs in none.
+
+On a SQLite writer the transaction is off by default. SQLite has one writer
+lock for the whole database, so a chunk-long transaction makes every other
+worker writing to it wait, and fail with "database is locked" once its busy
+timeout runs out, which is worse than the duplicates the transaction prevents.
+A job that wants it on SQLite anyway, such as one run by a single worker,
+overrides the method that decides:
+
+```php
+protected function runsInTransaction(): bool
+{
+    return $this->transactional;
+}
+```
+
+The transaction covers only writes on the writer's connection. Writes on
+another connection, and
+side effects such as mail, are not rolled back. A job dispatched from the chunk
+is pushed at once and survives a rollback, unless the queue connection has
+`after_commit` enabled (or the dispatch uses `afterCommit()`), which defers the
+push to the commit and drops it on rollback, or the queue is a `database` queue
+on the writer's own connection, whose push is a write inside the transaction.
+
+Nor does it make a chunk exactly-once. A second worker that takes the chunk
+while the first is still running past the queue connection's `retry_after`
+commits it again, and a worker that dies after the commit but before the queue
+deletes the job leaves a retry that writes the committed chunk again. A chunk
+that holds locks for a long time is the cost.
+
+A job whose writes cannot run in one transaction, or that manages its own
+transactions, opts out on the job class and makes its writes safe to repeat:
+
+```php
+protected bool $transactional = false;
+```
+
+Opting out does not make writes on another connection safe: the transaction
+never covered them, with or without it. Three cases need care:
+
+- **Catching a failed statement and carrying on, on a PostgreSQL destination.**
+  PostgreSQL aborts the whole transaction when a statement fails, even if the
+  job catches the exception, so every later statement in the chunk fails with
+  SQLSTATE `25P02` and the chunk fails. Run the statement that may fail in a
+  nested transaction on the writer's connection, which Laravel issues as a
+  savepoint; a failure then rolls back only that statement:
+
+  ```php
+  try {
+      $this->writer()->getConnection()->transaction(
+          fn () => $this->writer()->getConnection()->table('users')->insert($row)
+      );
+  } catch (QueryException $e) {
+      // Skip the row; the chunk's transaction is still usable.
+  }
+  ```
+
+  `DB::transaction()` does the same when the writer uses the default
+  connection. The statement has to run inside the closure: a row buffered with
+  `add()` is written at the chunk's flush, outside it. Opting out also works.
+- **DDL on a MySQL or MariaDB destination.** `CREATE`, `ALTER`, `DROP`,
+  `TRUNCATE` and similar statements commit the open transaction implicitly and
+  leave the connection in autocommit. The rows written before the DDL are
+  committed by it and every row after it is committed as it is written, the
+  chunk's closing commit fails with "There is no active transaction", and the
+  retry writes all of those rows again. Such a job should opt out.
+- **Rows that must be visible to other connections before the chunk ends.**
+  Nothing is visible outside the transaction until it commits. Such a job
+  should opt out.
+
 ## Do not
 
 - **Do not save one model per row** inside `handleItem()` when the rows could be

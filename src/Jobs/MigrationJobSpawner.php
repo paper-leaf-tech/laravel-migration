@@ -2,23 +2,22 @@
 
 namespace PaperleafTech\LaravelMigration\Jobs;
 
-use Illuminate\Bus\Batchable;
-use Illuminate\Bus\Queueable;
-use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Database\Query\Builder;
 use Illuminate\Database\Query\Expression;
-use Illuminate\Foundation\Bus\Dispatchable;
-use Illuminate\Queue\InteractsWithQueue;
-use Illuminate\Queue\SerializesModels;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Queue;
 use PaperleafTech\LaravelMigration\Support\SourceIdentifiers;
 
-class MigrationJobSpawner implements ShouldQueue
+/**
+ * Plans the chunk jobs for one table and pushes them to the queue.
+ *
+ * @internal Run it in the command process, never as a queued job: planning a
+ * large table outlasts a worker's timeout and the connection's retry_after, and
+ * a released planning job re-dispatches chunks it had already pushed.
+ */
+class MigrationJobSpawner
 {
-    use Batchable, Dispatchable, InteractsWithQueue, Queueable, SerializesModels;
-
     /**
      * Column types eligible for keyset chunking. Boundary values are inlined
      * into the chunk SQL rather than bound, so restricting to integers makes
@@ -59,6 +58,26 @@ class MigrationJobSpawner implements ShouldQueue
      */
     protected ?array $boundaries = null;
 
+    /**
+     * Schema read from the source, keyed by kind then table. Held on the
+     * instance rather than in the application cache: a cached result outlives
+     * the run that read it, so an empty list read before the table existed (or
+     * a schema the legacy owner has since changed) would silently downgrade
+     * every later run to unordered offset chunking.
+     *
+     * @var array<string, array<string, array<int, array<string, mixed>>>>
+     */
+    protected array $schemaMemo = [];
+
+    /**
+     * Why an inspection failed, keyed by kind then table, so the error that
+     * stops the run can say what went wrong (a permission, a bad connection)
+     * instead of only pointing at the log.
+     *
+     * @var array<string, array<string, \Throwable>>
+     */
+    protected array $schemaFailures = [];
+
     public function __construct(
         protected string $job_class,
         protected string $conn,
@@ -76,10 +95,20 @@ class MigrationJobSpawner implements ShouldQueue
         // chunk when handle() builds the select.
         $this->identifiers()->aliasCase();
 
+        // Before any count or boundary query, so a typo or a table that has
+        // not been restored yet is a command error rather than a raw
+        // QueryException.
+        $this->assertTablesExist();
+
         $this->primaryKeyColumns = $this->resolvePrimaryKeyColumns();
         $this->keyColumn = $this->resolveKeyColumn();
 
         $this->assertSelectedColumnsExist();
+
+        // Here rather than when the first chunk query is shipped, so a bound
+        // constraint is a command error on the offset path too, which ships
+        // no SQL until handle().
+        $this->assertConstraintsAreUnbound();
 
         // Keyset chunking gets its totals from the boundary query, which walks
         // the key column once and reports both the boundaries and the distinct
@@ -205,7 +234,7 @@ class MigrationJobSpawner implements ShouldQueue
 
         foreach ($queries as $query) {
             $migration_job = (new $this->job_class)
-                ->setQuery($query->toSql())
+                ->setQuery($this->shippableSql($query))
                 ->setConnection($this->conn)
                 ->setTable($this->table);
 
@@ -230,6 +259,49 @@ class MigrationJobSpawner implements ShouldQueue
         if ($pending !== []) {
             $this->pushChunks($pending, $onChunk);
         }
+    }
+
+    /**
+     * Refuse constraints that carry bindings before any chunk is planned.
+     *
+     * No configuration produces one: wheres are applied with whereRaw() and
+     * joins compare columns. This guards against a future change, or a
+     * subclass overriding applyConstraints(), that adds a bound value.
+     *
+     * @throws \InvalidArgumentException
+     */
+    protected function assertConstraintsAreUnbound(): void
+    {
+        $query = DB::connection($this->conn)->table($this->table_expr);
+
+        $this->applyConstraints($query);
+
+        $this->shippableSql($query);
+    }
+
+    /**
+     * The query's SQL, for statements that are sent without bindings.
+     *
+     * Both the chunk queries and the boundary query are shipped as bare SQL,
+     * so a bound value would be dropped and the query would silently match the
+     * wrong rows (on the boundary query, usually none, giving zero chunks).
+     * Constraints must be raw predicates with the values inlined.
+     *
+     * InvalidArgumentException rather than LogicException because the
+     * command's makeSpawner() reports that one as a clean error.
+     *
+     * @throws \InvalidArgumentException
+     */
+    protected function shippableSql(Builder $query): string
+    {
+        if ($query->getBindings() !== []) {
+            throw new \InvalidArgumentException(
+                'Queries are shipped as SQL without their bindings, so a bound value would be silently lost. '
+                .'Express constraints as raw predicates with the values inlined.'
+            );
+        }
+
+        return $query->toSql();
     }
 
     /**
@@ -297,7 +369,7 @@ class MigrationJobSpawner implements ShouldQueue
                 .' count(*) over () as total_keys'
                 .' from (%s) as source_keys'
             .') as ordered_keys where (row_num - 1) %% %d = 0 order by row_num',
-            $keys->toSql(),
+            $this->shippableSql($keys),
             $this->chunk_size
         );
 
@@ -339,7 +411,7 @@ class MigrationJobSpawner implements ShouldQueue
     }
 
     /**
-     * The source table's columns, read once per table per cache lifetime.
+     * The source table's columns, read once per table per spawner instance.
      *
      * The constructor needs column types to pick a key column and handle()
      * needs column names to build the select, so both go through here rather
@@ -349,43 +421,106 @@ class MigrationJobSpawner implements ShouldQueue
      */
     protected function sourceColumns(string $table): array
     {
-        return $this->rememberSchema($table, 'columns', fn (): array => DB::connection($this->conn)
-            ->getSchemaBuilder()
-            ->getColumns($table));
+        return $this->rememberSchema($table, 'columns', fn (): array => $this->identifiers()->splitsQualifiedNames()
+            ? DB::connection($this->conn)->getSchemaBuilder()->getColumns($table)
+            : $this->readLiteralSchema($table, 'columns'));
     }
 
     /**
-     * The source table's indexes, read once per table per cache lifetime.
+     * The source table's indexes, read once per table per spawner instance.
      *
      * @return array<int, array<string, mixed>>
      */
     protected function sourceIndexes(string $table): array
     {
-        return $this->rememberSchema($table, 'indexes', fn (): array => DB::connection($this->conn)
-            ->getSchemaBuilder()
-            ->getIndexes($table));
+        return $this->rememberSchema($table, 'indexes', fn (): array => $this->identifiers()->splitsQualifiedNames()
+            ? DB::connection($this->conn)->getSchemaBuilder()->getIndexes($table)
+            : $this->readLiteralSchema($table, 'indexes'));
     }
 
     /**
-     * Cache one piece of schema for a source table.
+     * Read columns or indexes on a driver where a dot is part of the table
+     * name (MySQL, MariaDB), looking the whole name up in the connection's
+     * own database.
      *
-     * Source databases are being read out of, not written to, so the schema is
-     * treated as fixed for the life of the cache. Clear the cache if the legacy
-     * schema changes mid-project.
+     * From Laravel 12 the schema builder splits every name on its dot, on
+     * these drivers too, so a legacy table literally named LEGACY.USERS was
+     * looked up as table USERS in database LEGACY and came back empty. The
+     * grammar's compile methods take the database and table as separate
+     * arguments on Laravel 11, 12 and 13 alike, so calling them directly
+     * keeps the name whole on every supported version.
+     *
+     * @param  'columns'|'indexes'  $kind
+     * @return array<int, array<string, mixed>>
+     */
+    protected function readLiteralSchema(string $table, string $kind): array
+    {
+        $connection = DB::connection($this->conn);
+
+        // Resolving the builder also installs the default schema grammar,
+        // which a connection does not have until something asks for it.
+        $connection->getSchemaBuilder();
+
+        $grammar = $connection->getSchemaGrammar();
+        $database = $connection->getDatabaseName();
+        $table = $connection->getTablePrefix().$table;
+        $processor = $connection->getPostProcessor();
+
+        return $kind === 'columns'
+            ? $processor->processColumns($connection->selectFromWriteConnection($grammar->compileColumns($database, $table)))
+            : $processor->processIndexes($connection->selectFromWriteConnection($grammar->compileIndexes($database, $table)));
+    }
+
+    /**
+     * Read one piece of schema for a source table, at most once per kind per
+     * table for the life of this instance.
+     *
+     * A failed inspection is memoised as empty too, so it is logged once
+     * rather than once per caller.
      *
      * @param  \Closure(): array<int, array<string, mixed>>  $callback
      * @return array<int, array<string, mixed>>
      */
     protected function rememberSchema(string $table, string $kind, \Closure $callback): array
     {
-        $key = "laravel-migration:schema:{$this->conn}:{$table}:{$kind}";
+        if (isset($this->schemaMemo[$kind]) && array_key_exists($table, $this->schemaMemo[$kind])) {
+            return $this->schemaMemo[$kind][$table];
+        }
 
         try {
-            return cache()->rememberForever($key, $callback);
+            $schema = $callback();
         } catch (\Throwable $e) {
             $this->warn("could not inspect {$kind}", $e);
 
-            return [];
+            $this->schemaFailures[$kind][$table] = $e;
+            $schema = [];
+        }
+
+        return $this->schemaMemo[$kind][$table] = $schema;
+    }
+
+    /**
+     * Fail when the base table or a joined table cannot be seen on the source
+     * connection.
+     *
+     * Schema::hasTable() is avoided because on MySQL it resolves a dotted
+     * name differently from SourceIdentifiers. A table with no columns is
+     * indistinguishable from a missing one through the schema builder, and
+     * neither can be migrated.
+     */
+    protected function assertTablesExist(): void
+    {
+        foreach (array_unique($this->selectableTables()) as $table) {
+            if ($this->sourceColumns($table) === []) {
+                $cause = $this->schemaFailures['columns'][$table] ?? null;
+
+                throw new \InvalidArgumentException(sprintf(
+                    'Table "%s" was not found on connection "%s", has no columns, or could not be inspected (see the log).%s',
+                    $table,
+                    $this->conn,
+                    $cause === null ? '' : ' Inspection failed: '.$cause->getMessage()
+                ));
+            }
         }
     }
 
@@ -471,8 +606,8 @@ class MigrationJobSpawner implements ShouldQueue
     }
 
     /**
-     * Built on demand rather than held, because a connection does not
-     * serialise and the spawner is a queueable job.
+     * Built on demand rather than held, so the grammar always follows the
+     * source connection as it is at call time.
      */
     protected function identifiers(): SourceIdentifiers
     {

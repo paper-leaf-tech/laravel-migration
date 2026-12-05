@@ -56,6 +56,8 @@ class CrossDriverQuotingTest extends TestCase
 
     public function test_no_source_query_is_backtick_quoted_on_a_non_mysql_source(): void
     {
+        $this->requireSchemaQualifiedSqliteInspection();
+
         DB::connection('migration')->flushQueryLog();
         DB::connection('migration')->enableQueryLog();
 
@@ -69,6 +71,8 @@ class CrossDriverQuotingTest extends TestCase
 
     public function test_a_schema_qualified_table_is_read_as_schema_and_table(): void
     {
+        $this->requireSchemaQualifiedSqliteInspection();
+
         $this->assertSame(
             '"legacy"."user_account"',
             MigrationCommand::getTableNameExpression('legacy.user_account', 'migration')
@@ -92,6 +96,8 @@ class CrossDriverQuotingTest extends TestCase
 
     public function test_a_join_to_another_schema_qualified_table(): void
     {
+        $this->requireSchemaQualifiedSqliteInspection();
+
         $this->spawn('legacy.user_account', joins: [[
             'table' => 'legacy.region',
             'first' => 'legacy.user_account.region_id',
@@ -108,6 +114,8 @@ class CrossDriverQuotingTest extends TestCase
 
     public function test_aliases_can_be_upper_cased_so_lower_case_sources_keep_legacy_property_names(): void
     {
+        $this->requireSchemaQualifiedSqliteInspection();
+
         config()->set('laravel-migration.alias_case', 'upper');
 
         $this->spawn('legacy.user_account')->handle();
@@ -178,6 +186,23 @@ class CrossDriverQuotingTest extends TestCase
     {
         $this->assertTrue($this->invoke($this->bareSpawner('pg', 't'), 'supportsWindowFunctions'));
         $this->assertTrue($this->invoke($this->bareSpawner('migration', 't'), 'supportsWindowFunctions'), 'SQLite 3.25+');
+    }
+
+    /**
+     * The attached SQLite database stands in for a PostgreSQL schema, which
+     * only works where the SQLite schema builder reads schema.table. Laravel
+     * 12 added that; Laravel 11's SQLite grammar rewrites the name to
+     * legacy__user_account in the main database and finds nothing. Real
+     * schema-qualified reads, on every version, are PostgresSourceTest's job.
+     */
+    private function requireSchemaQualifiedSqliteInspection(): void
+    {
+        if (version_compare($this->app->version(), '12.0.0', '<')) {
+            $this->markTestSkipped(
+                'Needs Laravel 12+: the SQLite schema builder only reads schema.table on an attached database from Laravel 12. '
+                .'PostgresSourceTest covers schema-qualified tables on a real PostgreSQL server.'
+            );
+        }
     }
 
     private function spawn(string $table, array $joins = [], int $chunkSize = 500, array $columns = []): MigrationJobSpawner

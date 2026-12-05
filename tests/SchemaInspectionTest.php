@@ -43,7 +43,20 @@ class SchemaInspectionTest extends TestCase
         );
     }
 
-    public function test_a_second_spawner_for_the_same_table_reuses_the_cached_schema(): void
+    public function test_each_schema_kind_is_read_once_per_table_within_one_spawner(): void
+    {
+        DB::connection('migration')->flushQueryLog();
+        DB::connection('migration')->enableQueryLog();
+
+        $this->spawner();
+
+        $queries = $this->schemaQueries();
+
+        $this->assertNotEmpty($queries);
+        $this->assertSame($queries, array_values(array_unique($queries)));
+    }
+
+    public function test_a_second_spawner_reads_the_schema_afresh(): void
     {
         $this->spawner();
 
@@ -52,7 +65,11 @@ class SchemaInspectionTest extends TestCase
 
         $this->spawner();
 
-        $this->assertSame([], $this->schemaQueries());
+        $this->assertNotSame(
+            [],
+            $this->schemaQueries(),
+            'Schema is held per instance, never across runs, so a legacy schema change is seen.'
+        );
     }
 
     /**

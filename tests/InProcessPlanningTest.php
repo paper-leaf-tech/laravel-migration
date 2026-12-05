@@ -2,6 +2,7 @@
 
 namespace PaperleafTech\LaravelMigration\Tests;
 
+use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
@@ -64,5 +65,15 @@ class InProcessPlanningTest extends TestCase
             '/USERS [. ]+500 rows, 5 jobs/',
             Artisan::output()
         );
+    }
+
+    public function test_the_spawner_cannot_be_dispatched_to_a_queue(): void
+    {
+        $this->assertNotInstanceOf(
+            ShouldQueue::class,
+            (new \ReflectionClass(MigrationJobSpawner::class))->newInstanceWithoutConstructor(),
+            'A queued spawner re-dispatches already-pushed chunks when the job is released past retry_after.'
+        );
+        $this->assertFalse(method_exists(MigrationJobSpawner::class, 'dispatch'));
     }
 }

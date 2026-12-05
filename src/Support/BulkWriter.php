@@ -306,6 +306,15 @@ class BulkWriter
         };
     }
 
+    /**
+     * The destination connection, so a caller can scope a transaction to
+     * exactly the connection this writer writes to.
+     */
+    public function getConnection(): Connection
+    {
+        return $this->connection();
+    }
+
     protected function connection(): Connection
     {
         return DB::connection($this->connection);

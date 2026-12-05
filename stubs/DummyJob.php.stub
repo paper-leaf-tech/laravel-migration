@@ -3,9 +3,8 @@
 namespace App\Jobs\Migration;
 
 use PaperleafTech\LaravelMigration\Jobs\BaseMigrationJob;
-use PaperleafTech\LaravelMigration\Interfaces\MigrationJobInterface;
 
-class DummyJob extends BaseMigrationJob implements MigrationJobInterface
+class DummyJob extends BaseMigrationJob
 {
     /**
      * Handle the migration job for the given item.

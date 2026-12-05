@@ -92,6 +92,23 @@ class DryRunTest extends TestCase
         $this->assertStringNotContainsString('not listed in any dependency group', $output);
     }
 
+    public function test_config_changed_after_the_command_has_run_is_honoured_on_the_next_run(): void
+    {
+        // Artisan resolves the command once and reuses the instance, so the
+        // first run here fixes which object the second run gets.
+        $this->assertStringContainsString('750 rows', $this->runMigration(['--all' => true, '--dry-run' => true]));
+
+        config([
+            'laravel-migration.table_dependency_groups' => [['USERS', 'COMPANIES', 'ORPHANED']],
+            'laravel-migration.default_chunk_size' => 50,
+        ]);
+
+        $output = $this->runMigration(['--all' => true, '--dry-run' => true]);
+
+        $this->assertStringContainsString('760 rows', $output);
+        $this->assertStringContainsString('16 jobs', $output);
+    }
+
     private function runMigration(array $arguments): string
     {
         $this->assertSame(0, Artisan::call('migration:run', $arguments));

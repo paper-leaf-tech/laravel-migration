@@ -16,7 +16,7 @@ return [
     'queue_name' => env('MIGRATION_QUEUE_NAME', 'default'),
 
     /**
-     * The queue connection to use for migration jobs. Can either be database, which 
+     * The queue connection to use for migration jobs. Can either be database, which
      * requires the jobs table, or it can be redis.
      */
     'queue_connection' => env('MIGRATION_QUEUE_CONNECTION', 'database'),

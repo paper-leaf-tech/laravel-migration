@@ -2,8 +2,10 @@
 
 namespace PaperleafTech\LaravelMigration\Tests;
 
+use Illuminate\Contracts\Console\Kernel;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
+use PaperleafTech\LaravelMigration\Commands\MigrationCommand;
 use PaperleafTech\LaravelMigration\Tests\Fixtures\RecordingJob;
 
 class MigrationCommandTest extends TestCase
@@ -37,6 +39,33 @@ class MigrationCommandTest extends TestCase
     public function test_migrating_a_mapped_table_reports_success(): void
     {
         $this->createSourceUsers(3);
+
+        $this->artisan('migration:run', ['table' => 'USERS'])
+            ->assertExitCode(0);
+
+        $this->assertCount(3, RecordingJob::$items);
+    }
+
+    /**
+     * handle() reloads the configuration on every run, so a subclass that
+     * set the mapping in its constructor would get the configured one back.
+     * Overriding loadConfiguration() is the supported way to adjust it.
+     */
+    public function test_a_subclass_that_overrides_load_configuration_is_honoured_on_a_run(): void
+    {
+        $this->createSourceUsers(3);
+
+        config()->set('laravel-migration.table_job_mapping', []);
+
+        $this->app[Kernel::class]->registerCommand(new class extends MigrationCommand
+        {
+            protected function loadConfiguration(): void
+            {
+                parent::loadConfiguration();
+
+                $this->mapping = ['USERS' => RecordingJob::class];
+            }
+        });
 
         $this->artisan('migration:run', ['table' => 'USERS'])
             ->assertExitCode(0);

@@ -2,6 +2,63 @@
 
 All notable changes to `laravel-migration` will be documented in this file
 
+## 3.0.0
+
+Chunk jobs now run in a transaction (except on SQLite destinations), the
+command's checks and error reporting were tightened, and the package is tested
+against real MySQL, MariaDB, PostgreSQL and Redis. Read the breaking changes
+before upgrading if your jobs catch failed statements, run DDL, or rely on
+their rows being visible before the chunk ends, or if you extend
+`MigrationCommand` or use `MigrationJobSpawner` directly.
+
+### Breaking changes
+
+- **Chunk jobs are transactional by default, except on a SQLite destination.** Each chunk runs in one transaction on its writer's connection; see "Chunk transactions and retries" in the README. A SQLite writer gets no transaction by default: SQLite has one writer lock for the whole database, so a chunk-long transaction makes concurrent workers wait and fail with "database is locked", which is worse than the duplicate rows the transaction guards against. A job that wants the transaction on SQLite anyway (a single worker, say) overrides `runsInTransaction()` to return `$this->transactional`. A job that cannot run inside one, or that needs its rows visible to other connections before the chunk ends, can opt out with `protected bool $transactional = false;` and make its writes safe to repeat. Writes on other connections are not covered by the transaction, with or without the opt-out. The transaction is opened by `BaseMigrationJob::handle()`, so a job that overrides `handle()` without calling `parent::handle()` gets none. Three cases fail where they did not before:
+  - **PostgreSQL destination, a job that catches a failed statement and carries on.** PostgreSQL aborts the transaction when a statement fails, even if the job catches the exception, so every later statement in the chunk fails with SQLSTATE `25P02` and the chunk fails. Run the risky statement in a nested transaction on the writer's connection (`$this->writer()->getConnection()->transaction(...)`, or `DB::transaction(...)` when the writer uses the default connection), which Laravel issues as a savepoint, so a failure rolls back only that statement; or opt out.
+  - **MySQL or MariaDB destination, a job that runs DDL inside a chunk.** DDL commits the open transaction implicitly and leaves the connection in autocommit, so the rows written before it and every row written after it are committed. The closing commit then fails with "There is no active transaction", the job fails, and its retry writes all of those rows again. Such a job should opt out.
+  - **A job that relies on its rows being visible to other connections before the chunk ends.** They are not visible until the transaction commits. Such a job should opt out.
+- **`BaseMigrationJob` has a new protected method, `runsInTransaction(): bool`,** which decides whether `handle()` opens the chunk transaction. A job that already declares a method of that name must make it compatible.
+- **Mapped job classes must extend `BaseMigrationJob`.** The generated stub already does; it no longer implements `MigrationJobInterface`, which is now documented as optional.
+- **Queue support is judged by driver.** Only `database` and `redis` drivers are accepted, whatever the connection is called. A connection that was accepted only because it was named `redis` or `database` is now rejected.
+- **The source schema is no longer cached across runs.** There is one schema read per table per run, and nothing is written to the application cache. Entries 2.3.0 left under `laravel-migration:schema:*` are no longer read and can be cleared.
+- **A table that cannot be inspected stops the run.** This includes every joined table: one that is missing, has no columns, or whose inspection throws is now a fatal configuration error before any chunk is planned, where it was previously logged and the run went on.
+- **`MigrationJobSpawner` is no longer queueable.** It no longer implements `ShouldQueue` or uses the queue traits (`Batchable`, `Dispatchable`, `InteractsWithQueue`, `Queueable`, `SerializesModels`), so `MigrationJobSpawner::dispatch()` and `onQueue()` are gone. The command has planned chunks in process since 2.0.0.
+- **`MigrationCommand` subclasses:**
+  - `SUPPORTED_QUEUE_CONNECTIONS` is replaced by `SUPPORTED_QUEUE_DRIVERS`.
+  - `migrateJobGroup(array $group, ProgressBar $progressBar)` is now `migrateJobGroup(array $group, ProgressBar $progressBar, ?bool $sync = null)`, and `shouldWait()` is now `shouldWait(?bool $sync = null)`. An override must accept the new parameter.
+  - `runAfterJobs()` now declares a `bool` return type (whether every after job was dispatched and none failed). An override must declare it too.
+  - `$dependancyMapping` is renamed `$dependencyMapping`.
+  - `handle()` now calls `loadConfiguration()` at the start of every run, which sets `$queueName`, `$queueConnection`, `$connection`, `$chunkSize`, `$mapping`, `$dependencyMapping` and `$afterJobs` from config. A subclass that sets any of them in its constructor silently gets the configured values back on a run. Override `loadConfiguration()` instead: call `parent::loadConfiguration()`, then adjust.
+  - New protected members a subclass may collide with: `loadConfiguration()`, `queueDriver()`, `redisIsReachable()`, `isRedisPong()`, `now()`, `pause()`, `STALL_WARNING_SECONDS`, `$migratingAll` and `$waitsOnQueue`. `verifyEnvironment()` reads the last two, which `handle()` sets from the run's options.
+- A failing after-job now makes the run exit non-zero, and an unreadable failed-jobs connection is reported before a run that will wait on the queue starts; a run in either state previously reported success or counted zero failures.
+
+### Fixed
+
+- A MySQL or MariaDB table whose name contains a dot works again on Laravel 12 and 13. From Laravel 12 the framework's schema builder reads every dotted name as `schema.table`, so a table literally named `LEGACY.USERS` was looked up as `USERS` in database `LEGACY`, came back with no columns, and the package then produced invalid SQL. On these drivers the package now reads columns and indexes itself with the whole name, so behaviour is the same on Laravel 11, 12 and 13.
+- Source schema is no longer cached across runs. It was stored in the application cache with no expiry, so a table created or altered after a first failed or stale run kept being reported as it had been. The schema is now read once per table per run.
+- A table that does not exist on the source (or a joined table that does not) stops the run before any chunk is planned, with `Table "X" was not found on connection "Y", has no columns, or could not be inspected (see the log).` and a non-zero exit, instead of failing later in chunk SQL. When the inspection threw, its message is appended.
+- The Redis reachability check no longer reports a healthy phpredis server as unreachable. It tested `$ping instanceof bool`, which is never true, so phpredis's `true` reply was judged by whether Predis was installed: without predis the check failed, and with it a phpredis reply was never actually checked. It now accepts `true`, a `PONG` string, or a predis status, and a ping that throws is reported as "Redis server is not reachable or not running", followed by the exception's message, instead of a stack trace.
+- A queue connection is judged by its configured driver, not by its name. A redis queue under a name other than `redis` is accepted, and a connection named `redis` whose driver is something else is rejected. The error names the connection and its driver.
+- An after-job that fails now makes the command exit non-zero, and an after-job class that does not exist is reported before an `--all` run starts instead of being skipped. Only `--all` runs after jobs, so a single-table run does not check them.
+- A `queue.failed.database` connection that cannot be read is reported before a run that will wait on the queue starts. It was treated as zero failed jobs. A run that does not wait (`--sync`, `--no-wait`, `--dry-run`, or a single table without `--queue`) never reads it and does not check it.
+- `migration:run TABLE --queue` whose table cannot be planned stops at the error, as the in-process run does, instead of also printing "Migrated 0 rows from 0 tables in 0 jobs".
+- A single-table run now goes through the same planning, progress and summary path as `--all`, and the command's configuration is reloaded on every run, so a second `Artisan::call('migration:run')` in one process sees current config.
+
+### Added
+
+- A warning, once per stalled stretch, when the queue depth has not changed for five minutes while the command waits. The wait continues.
+- Mapped job classes are validated before a run: each must exist and extend `BaseMigrationJob`.
+- A guard against bound parameters in the chunk and boundary queries, which are shipped as SQL without their bindings. No configuration can produce one today (mapping `wheres` are applied with `whereRaw()` and joins compare columns), so nothing users could hit is fixed; it stops a future change, or a `MigrationJobSpawner` subclass that adds a bound constraint, from silently dropping the value. The spawner refuses such a constraint when it is built, and the command reports it as an error before any chunk is planned.
+- GitHub Actions: the suite runs on PHP 8.2 to 8.6 against Laravel 11, 12 and 13, plus a lowest-dependencies run on Laravel 11, and an integration job on PHP 8.5 against MariaDB, MySQL, PostgreSQL and Redis (phpredis and predis). It runs on pushes to `main` and on pull requests, cancels a pull request run that a newer push to it supersedes (runs on `main` are never cancelled), and checks formatting with Pint pinned to an exact version.
+- Env-gated integration tests for MySQL/MariaDB (`MIGRATION_TEST_MYSQL_URL`) and Redis (`MIGRATION_TEST_REDIS_HOST`, `MIGRATION_TEST_REDIS_PORT`, `MIGRATION_TEST_REDIS_DATABASE`, `REDIS_CLIENT`). They are skipped by default; the suite still needs nothing but SQLite. `predis/predis` is a dev dependency.
+- README badges, and a README section on running the integration tests.
+
+### Changed
+
+- Each chunk job runs in a database transaction on its writer's connection, so an attempt that fails or is killed before it commits leaves nothing behind and the retry starts clean. It does not prevent duplicates when a second worker takes a chunk while the first is still running past the queue connection's `retry_after` (both then commit), or when a worker dies after the commit but before the queue deletes the job (the retry writes the chunk again). Jobs dispatched from the chunk are pushed at once and survive a rollback, unless the queue connection has `after_commit` enabled, which defers them to the commit and drops them on rollback, or the queue is a `database` queue on the writer's own connection. On a SQLite writer the transaction is off by default, because SQLite's single database-wide writer lock makes a chunk-long transaction block concurrent workers until they fail with "database is locked"; override `runsInTransaction()` to turn it on. A job that cannot run in one can opt out with `protected bool $transactional = false;` and make its writes safe to repeat; see the breaking changes above and "Chunk transactions and retries" in the README.
+- The package description in `composer.json` now says what the package does.
+- `MigrationJobSpawner` is marked `@internal`.
+
 ## 2.3.0
 
 Any source driver now works with any destination driver: MySQL/MariaDB, PostgreSQL and SQLite on either side.

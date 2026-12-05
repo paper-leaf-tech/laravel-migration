@@ -1,0 +1,212 @@
+name: tests
+
+# Pushes to main, and pull requests. A push to a PR's branch triggers only
+# the pull_request run, so the matrix does not run twice for it.
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+# A newer push to a PR cancels the run it supersedes. Pushes to main are
+# never cancelled, so every commit that lands there keeps a complete run.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    name: PHP ${{ matrix.php }}, Laravel ${{ matrix.laravel }}${{ matrix.stability == 'prefer-lowest' && ' (lowest)' || '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    strategy:
+      fail-fast: false
+      matrix:
+        php: ['8.2', '8.3', '8.4', '8.5', '8.6']
+        laravel: ['11', '12', '13']
+        stability: [prefer-stable]
+        include:
+          - laravel: '11'
+            testbench: '9'
+          - laravel: '12'
+            testbench: '10'
+          - laravel: '13'
+            testbench: '11'
+          - php: '8.2'
+            laravel: '11'
+            testbench: '9'
+            stability: prefer-lowest
+        exclude:
+          # illuminate/* 13 and orchestra/testbench 11 require php ^8.3.
+          - php: '8.2'
+            laravel: '13'
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: ${{ matrix.php }}
+          extensions: dom, curl, libxml, mbstring, zip, pdo, sqlite, pdo_sqlite
+          coverage: none
+          tools: composer:v2
+
+      # Pinned with --with rather than `composer require`, which would rewrite
+      # composer.json's illuminate constraint and fail PackageManifestTest.
+      # Laravel 11 is past security support and every 11.x release carries a
+      # Packagist security advisory, which Composer 2.9+ refuses to install by
+      # default. Blocking is lifted for those legs only, to test that the
+      # package still works there; the Laravel 12 and 13 legs keep it.
+      # COMPOSER_NO_BLOCKING is the variable Composer 2.10 and later read for
+      # this, as the --no-blocking option (src/Composer/Command/BaseCommand.php,
+      # initialize() and createPolicyConfig(), checked in the 2.11.3 phar). It
+      # lifts every policy block, not only advisories. The older
+      # COMPOSER_NO_SECURITY_BLOCKING (2.9.2 onwards) is still read as an
+      # alias but is deprecated with --no-security-blocking, and setup-php's
+      # composer:v2 is the latest 2.x, so only the current name is set. "0"
+      # leaves blocking on.
+      - name: Install dependencies
+        env:
+          COMPOSER_NO_BLOCKING: ${{ matrix.laravel == '11' && '1' || '0' }}
+          LARAVEL: ${{ matrix.laravel }}
+          TESTBENCH: ${{ matrix.testbench }}
+          LOWEST: ${{ matrix.stability == 'prefer-lowest' && '--prefer-lowest' || '' }}
+        run: composer update --prefer-stable ${LOWEST:+"$LOWEST"} --prefer-dist --no-interaction --no-progress --with "illuminate/support:^$LARAVEL.0" --with "orchestra/testbench:^$TESTBENCH.0"
+
+      # `composer show` takes one package (and an optional version), so each
+      # package is shown on its own.
+      - name: Installed versions
+        run: |
+          for package in laravel/framework orchestra/testbench phpunit/phpunit; do
+            composer show "$package" | grep -E '^(name|versions) +:'
+          done
+
+      - name: Run the test suite
+        run: vendor/bin/phpunit
+
+  integration:
+    name: Integration (${{ matrix.redis-client }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    strategy:
+      fail-fast: false
+      matrix:
+        redis-client: [phpredis, predis]
+
+    services:
+      mariadb:
+        image: mariadb:11
+        env:
+          MARIADB_ROOT_PASSWORD: secret
+          MARIADB_DATABASE: lm_test
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="healthcheck.sh --connect --innodb_initialized"
+          --health-interval=5s --health-timeout=5s --health-retries=30
+
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: secret
+          MYSQL_DATABASE: lm_test
+        ports:
+          - 3307:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -uroot -psecret"
+          --health-interval=5s --health-timeout=5s --health-retries=30
+
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: secret
+          POSTGRES_DB: lm_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U postgres"
+          --health-interval=5s --health-timeout=5s --health-retries=30
+
+      redis:
+        image: redis:7
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd="redis-cli ping"
+          --health-interval=5s --health-timeout=5s --health-retries=30
+
+    env:
+      MIGRATION_TEST_PGSQL_URL: pgsql://postgres:secret@127.0.0.1:5432/lm_test
+      MIGRATION_TEST_PGSQL_TABLE: legacy.user_account
+      MIGRATION_TEST_REDIS_HOST: 127.0.0.1
+      MIGRATION_TEST_REDIS_PORT: 6379
+      REDIS_CLIENT: ${{ matrix.redis-client }}
+
+    steps:
+      - uses: actions/checkout@v5
+
+      # PHP 8.5 rather than 8.6: phpredis 6.3.0, the current stable release,
+      # does not compile against PHP 8.6.
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.5'
+          extensions: dom, curl, libxml, mbstring, zip, pdo, sqlite, pdo_sqlite, pdo_mysql, pdo_pgsql, redis
+          coverage: none
+          tools: composer:v2
+
+      - name: Install dependencies
+        run: composer update --prefer-stable --prefer-dist --no-interaction --no-progress --with "illuminate/support:^13.0" --with "orchestra/testbench:^11.0"
+
+      # PostgresSourceTest only reads, so the table it reads is made here.
+      - name: Create the PostgreSQL source table
+        env:
+          PGPASSWORD: secret
+        run: |
+          psql -h 127.0.0.1 -U postgres -d lm_test -v ON_ERROR_STOP=1 <<'SQL'
+          create schema legacy;
+          create table legacy.user_account (user_id integer primary key, user_nm text not null, region_id integer);
+          insert into legacy.user_account select n, 'User ' || n, n % 7 from generate_series(1, 2500) as n;
+          SQL
+
+      # --fail-on-skipped: an env-gated test that skips here is misconfigured
+      # CI, not a pass.
+      - name: Integration tests (MariaDB 11, PostgreSQL 17, Redis 7)
+        env:
+          MIGRATION_TEST_MYSQL_URL: mysql://root:secret@127.0.0.1:3306/lm_test
+        run: vendor/bin/phpunit --fail-on-skipped --filter 'MySqlSourceTest|PostgresSourceTest|RedisQueueTest'
+
+      - name: Integration tests (MySQL 8.4)
+        if: ${{ !cancelled() }}
+        env:
+          MIGRATION_TEST_MYSQL_URL: mysql://root:secret@127.0.0.1:3307/lm_test
+        run: vendor/bin/phpunit --fail-on-skipped --filter MySqlSourceTest
+
+  pint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.4'
+          coverage: none
+          tools: composer:v2
+
+      # Pint is pinned to an exact version so a new Pint release, which can
+      # change its rules, cannot fail this job with no code change. To bump
+      # it, update the version here, run `vendor/bin/pint` locally at that
+      # version, and commit any reformatting with the bump.
+      - name: Install dependencies
+        run: composer update --prefer-stable --prefer-dist --no-interaction --no-progress --with "laravel/pint:1.32.1"
+
+      - name: Pint version
+        run: vendor/bin/pint --version
+
+      - name: Check formatting
+        run: vendor/bin/pint --test
