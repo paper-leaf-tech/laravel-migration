@@ -151,12 +151,44 @@ not stop a second worker from running the same chunk if the first is still
 going past the queue connection's `retry_after`: both commit. A chunk that
 holds locks for a long time is the cost.
 
-If a job must write outside its writer's connection, or cannot afford one long
-transaction, opt out on the job class and make its writes safe to repeat:
+A job whose writes cannot run in one transaction, or that manages its own
+transactions, opts out on the job class and makes its writes safe to repeat:
 
 ```php
 protected bool $transactional = false;
 ```
+
+Opting out does not make writes on another connection safe: the transaction
+never covered them, with or without it. Three cases need care:
+
+- **Catching a failed statement and carrying on, on a PostgreSQL destination.**
+  PostgreSQL aborts the whole transaction when a statement fails, even if the
+  job catches the exception, so every later statement in the chunk fails with
+  SQLSTATE `25P02` and the chunk fails. Run the statement that may fail in a
+  nested transaction on the writer's connection, which Laravel issues as a
+  savepoint; a failure then rolls back only that statement:
+
+  ```php
+  try {
+      $this->writer()->getConnection()->transaction(
+          fn () => $this->writer()->getConnection()->table('users')->insert($row)
+      );
+  } catch (QueryException $e) {
+      // Skip the row; the chunk's transaction is still usable.
+  }
+  ```
+
+  `DB::transaction()` does the same when the writer uses the default
+  connection. The statement has to run inside the closure: a row buffered with
+  `add()` is written at the chunk's flush, outside it. Opting out also works.
+- **DDL on a MySQL or MariaDB destination.** `CREATE`, `ALTER`, `DROP`,
+  `TRUNCATE` and similar statements commit the open transaction implicitly. The
+  rows written so far are committed, the chunk's closing commit fails with
+  "There is no active transaction", and the retry writes those rows again. Such
+  a job should opt out.
+- **Rows that must be visible to other connections before the chunk ends.**
+  Nothing is visible outside the transaction until it commits. Such a job
+  should opt out.
 
 ## Do not
 
