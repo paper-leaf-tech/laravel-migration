@@ -271,7 +271,7 @@ Chunk composition differs from versions before `1.1.0`. Upgrade between full mig
 
 ## 🔁 Chunk transactions and retries
 
-Each chunk job runs inside one database transaction, on the connection its writer targets (the application's default connection unless the job overrides `writer()`), unless that connection is SQLite. The writer is insert-only, so a chunk that failed partway and was retried would otherwise write the rows it had already written a second time. With the transaction, a failed or killed attempt leaves nothing behind and the retry starts clean.
+Each chunk job runs inside one database transaction, on the connection its writer targets (the application's default connection unless the job overrides `writer()`), unless that connection is SQLite. The writer is insert-only, so a chunk that failed partway and was retried would otherwise write the rows it had already written a second time. With the transaction, an attempt that fails or is killed before it commits leaves nothing behind, and the retry starts clean. The transaction is opened by `BaseMigrationJob::handle()`, so a job that overrides `handle()` without calling `parent::handle()` gets no transaction.
 
 **SQLite destinations run without the transaction by default.** SQLite has one writer lock for the whole database, so a transaction held for a whole chunk makes every other worker writing to that database wait for it, and fail with "database is locked" once its busy timeout runs out. With more than one worker that is worse than the duplicate rows the transaction guards against, so on SQLite a retry after a partial failure writes the rows that had already been written again. A job that wants the transaction on SQLite anyway, for example because a single worker runs the migration, overrides the method that makes the decision:
 
@@ -282,7 +282,12 @@ protected function runsInTransaction(): bool
 }
 ```
 
-The transaction does not make a chunk exactly-once in every case. If a second worker picks the chunk up while the first is still running it, which happens when the first runs longer than the queue connection's `retry_after`, both attempts run to completion and both commit, and the rows are written twice. The transaction also covers only writes on the writer's connection: writes on other connections, and side effects such as mail or dispatched jobs, are not rolled back. The cost is one transaction held open, with its locks, for the length of the chunk.
+The transaction does not make a chunk exactly-once in every case:
+
+- If a second worker picks the chunk up while the first is still running it, which happens when the first runs longer than the queue connection's `retry_after`, both attempts run to completion and both commit, and the rows are written twice.
+- If a worker dies after the chunk has committed but before the queue has deleted the job, the job is retried and the chunk, already written, is written a second time.
+
+The transaction also covers only writes on the writer's connection. Writes on other connections, and side effects such as mail, are not rolled back. A job dispatched from inside the chunk is pushed at once and stays queued after a rollback, unless the queue connection has `after_commit` enabled (or the job is dispatched with `afterCommit()`): the push then waits for the chunk's commit and is dropped if the chunk rolls back. A `database` queue whose connection is the writer's own connection is the other exception: there the push is itself a write inside the transaction, and is rolled back with it. The cost is one transaction held open, with its locks, for the length of the chunk.
 
 A job can opt out by overriding the property:
 
@@ -307,7 +312,7 @@ Three kinds of job behave differently inside the transaction:
   ```
 
   `DB::transaction()` does the same when the writer uses the default connection. The statement has to run inside the closure: a row buffered with `add()` is written at the chunk's flush, outside it. Alternatively, opt out of the transaction.
-- **A job that runs DDL on a MySQL or MariaDB destination.** `CREATE`, `ALTER`, `DROP`, `TRUNCATE` and similar statements commit the open transaction implicitly. The rows written so far are then committed, the chunk's closing commit fails with "There is no active transaction", and the job fails, so its retry writes those rows again. Such a job should opt out.
+- **A job that runs DDL on a MySQL or MariaDB destination.** `CREATE`, `ALTER`, `DROP`, `TRUNCATE` and similar statements commit the open transaction implicitly, and the connection is then back in autocommit. The rows written before the DDL statement are committed by it, and every row written after it is committed as it is written, so nothing in the chunk can be rolled back any more. The chunk's closing commit then fails with "There is no active transaction", the job fails, and its retry writes all of those rows again. Such a job should opt out.
 - **A job whose rows must be visible to other connections before the chunk ends.** Nothing is visible outside the transaction until it commits. Such a job should opt out.
 
 ## 🚨 When jobs fail

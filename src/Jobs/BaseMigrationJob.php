@@ -43,17 +43,34 @@ class BaseMigrationJob implements ShouldQueue
      * Whether handle() runs the whole chunk in one transaction.
      *
      * BulkWriter is insert-only, so a chunk that fails partway and is retried
-     * would write its already-written rows again. The transaction makes a
-     * failed or killed attempt leave nothing behind, so the retry starts
-     * clean. It does not cover a second worker picking the chunk up while the
-     * first is still running past the queue's retry_after: both attempts then
-     * run to completion and commit, and the rows are written twice.
+     * would write its already-written rows again. The transaction makes an
+     * attempt that fails or is killed before it commits leave nothing
+     * behind, so the retry starts clean. It does not cover a second worker
+     * picking the chunk up while the first is still running past the
+     * queue's retry_after: both attempts then run to completion and commit,
+     * and the rows are written twice. Nor does it cover a worker that dies
+     * after the commit but before the queue deletes the job: the retry
+     * writes the committed chunk a second time.
      *
      * It covers writes on the connection this job's writer targets, and
      * nothing else: writes on other connections, and side effects such as
-     * mail or dispatched jobs, are not rolled back. The cost is a single
-     * transaction held open for the length of the chunk, with its locks.
-     * Set this to false to run the chunk without one.
+     * mail, are not rolled back. A job dispatched from the chunk is pushed at
+     * once and survives a rollback, with two exceptions. When the queue
+     * connection has after_commit enabled, or the job is dispatched with
+     * afterCommit(), the push waits for the commit and is dropped on
+     * rollback. A database queue on the writer's own connection pushes with
+     * a write inside the transaction, which rolls back with it.
+     *
+     * On MySQL and MariaDB, DDL in the chunk commits the transaction
+     * implicitly and leaves the connection in autocommit, so the rows written
+     * before it and every row written after it are committed, and the
+     * closing commit fails with "There is no active transaction".
+     *
+     * The cost is a single transaction held open for the length of the
+     * chunk, with its locks. Set this to false to run the chunk without one.
+     *
+     * The transaction is opened by handle(), so a job that overrides handle()
+     * without calling parent::handle() gets none.
      *
      * True does not mean every chunk gets one: on a SQLite writer the
      * transaction is off by default. See runsInTransaction(), which makes
@@ -83,7 +100,11 @@ class BaseMigrationJob implements ShouldQueue
     }
 
     /**
-     * Execute the job.
+     * Execute the job: run the chunk, in a transaction when
+     * runsInTransaction() says so.
+     *
+     * An override that does not call parent::handle() runs no transaction
+     * and does not flush the writer's buffered rows.
      */
     public function handle(): void
     {

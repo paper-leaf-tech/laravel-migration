@@ -143,7 +143,9 @@ which is what makes a legacy id enough to identify a row.
 `handle()` wraps the chunk, including the final flush of buffered writes, in one
 transaction on the writer's connection. The writer is insert-only, so without
 it a chunk that failed partway and was retried would write its first rows
-twice; with it, a failed or killed attempt leaves nothing behind.
+twice; with it, an attempt that fails or is killed before it commits leaves
+nothing behind. A job that overrides `handle()` must call `parent::handle()`,
+which opens the transaction; without it the chunk runs in none.
 
 On a SQLite writer the transaction is off by default. SQLite has one writer
 lock for the whole database, so a chunk-long transaction makes every other
@@ -160,10 +162,17 @@ protected function runsInTransaction(): bool
 ```
 
 It covers only writes on that connection. Writes on another connection, and
-side effects such as mail or dispatched jobs, are not rolled back. It also does
-not stop a second worker from running the same chunk if the first is still
-going past the queue connection's `retry_after`: both commit. A chunk that
-holds locks for a long time is the cost.
+side effects such as mail, are not rolled back. A job dispatched from the chunk
+is pushed at once and survives a rollback, unless the queue connection has
+`after_commit` enabled (or the dispatch uses `afterCommit()`), which defers the
+push to the commit and drops it on rollback, or the queue is a `database` queue
+on the writer's own connection, whose push is a write inside the transaction.
+
+It does not make a chunk exactly-once. A second worker that takes the chunk
+while the first is still running past the queue connection's `retry_after`
+commits it again, and a worker that dies after the commit but before the queue
+deletes the job leaves a retry that writes the committed chunk again. A chunk
+that holds locks for a long time is the cost.
 
 A job whose writes cannot run in one transaction, or that manages its own
 transactions, opts out on the job class and makes its writes safe to repeat:
@@ -196,10 +205,11 @@ never covered them, with or without it. Three cases need care:
   connection. The statement has to run inside the closure: a row buffered with
   `add()` is written at the chunk's flush, outside it. Opting out also works.
 - **DDL on a MySQL or MariaDB destination.** `CREATE`, `ALTER`, `DROP`,
-  `TRUNCATE` and similar statements commit the open transaction implicitly. The
-  rows written so far are committed, the chunk's closing commit fails with
-  "There is no active transaction", and the retry writes those rows again. Such
-  a job should opt out.
+  `TRUNCATE` and similar statements commit the open transaction implicitly and
+  leave the connection in autocommit. The rows written before the DDL are
+  committed by it and every row after it is committed as it is written, the
+  chunk's closing commit fails with "There is no active transaction", and the
+  retry writes all of those rows again. Such a job should opt out.
 - **Rows that must be visible to other connections before the chunk ends.**
   Nothing is visible outside the transaction until it commits. Such a job
   should opt out.
