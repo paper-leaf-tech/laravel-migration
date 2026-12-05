@@ -65,4 +65,14 @@ class InProcessPlanningTest extends TestCase
             Artisan::output()
         );
     }
+
+    public function test_the_spawner_cannot_be_dispatched_to_a_queue(): void
+    {
+        $this->assertNotInstanceOf(
+            \Illuminate\Contracts\Queue\ShouldQueue::class,
+            (new \ReflectionClass(MigrationJobSpawner::class))->newInstanceWithoutConstructor(),
+            'A queued spawner re-dispatches already-pushed chunks when the job is released past retry_after.'
+        );
+        $this->assertFalse(method_exists(MigrationJobSpawner::class, 'dispatch'));
+    }
 }

@@ -2,23 +2,22 @@
 
 namespace PaperleafTech\LaravelMigration\Jobs;
 
-use Illuminate\Bus\Batchable;
-use Illuminate\Bus\Queueable;
-use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Database\Query\Builder;
 use Illuminate\Database\Query\Expression;
-use Illuminate\Foundation\Bus\Dispatchable;
-use Illuminate\Queue\InteractsWithQueue;
-use Illuminate\Queue\SerializesModels;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Queue;
 use PaperleafTech\LaravelMigration\Support\SourceIdentifiers;
 
-class MigrationJobSpawner implements ShouldQueue
+/**
+ * Plans the chunk jobs for one table and pushes them to the queue.
+ *
+ * @internal Run it in the command process, never as a queued job: planning a
+ * large table outlasts a worker's timeout and the connection's retry_after, and
+ * a released planning job re-dispatches chunks it had already pushed.
+ */
+class MigrationJobSpawner
 {
-    use Batchable, Dispatchable, InteractsWithQueue, Queueable, SerializesModels;
-
     /**
      * Column types eligible for keyset chunking. Boundary values are inlined
      * into the chunk SQL rather than bound, so restricting to integers makes
@@ -533,8 +532,8 @@ class MigrationJobSpawner implements ShouldQueue
     }
 
     /**
-     * Built on demand rather than held, because a connection does not
-     * serialise and the spawner is a queueable job.
+     * Built on demand rather than held, so the grammar always follows the
+     * source connection as it is at call time.
      */
     protected function identifiers(): SourceIdentifiers
     {
