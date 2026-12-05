@@ -7,10 +7,11 @@ on:
     branches: [main]
   pull_request:
 
-# A newer push to the same branch or PR cancels the run it supersedes.
+# A newer push to a PR cancels the run it supersedes. Pushes to main are
+# never cancelled, so every commit that lands there keeps a complete run.
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -59,17 +60,29 @@ jobs:
       # Packagist security advisory, which Composer 2.9+ refuses to install by
       # default. Blocking is lifted for those legs only, to test that the
       # package still works there; the Laravel 12 and 13 legs keep it.
+      # COMPOSER_NO_BLOCKING is the variable Composer 2.10 and later read for
+      # this, as the --no-blocking option (src/Composer/Command/BaseCommand.php,
+      # initialize() and createPolicyConfig(), checked in the 2.11.3 phar). It
+      # lifts every policy block, not only advisories. The older
+      # COMPOSER_NO_SECURITY_BLOCKING (2.9.2 onwards) is still read as an
+      # alias but is deprecated with --no-security-blocking, and setup-php's
+      # composer:v2 is the latest 2.x, so only the current name is set. "0"
+      # leaves blocking on.
       - name: Install dependencies
         env:
           COMPOSER_NO_BLOCKING: ${{ matrix.laravel == '11' && '1' || '0' }}
-          COMPOSER_NO_SECURITY_BLOCKING: ${{ matrix.laravel == '11' && '1' || '0' }}
           LARAVEL: ${{ matrix.laravel }}
           TESTBENCH: ${{ matrix.testbench }}
           LOWEST: ${{ matrix.stability == 'prefer-lowest' && '--prefer-lowest' || '' }}
         run: composer update --prefer-stable ${LOWEST:+"$LOWEST"} --prefer-dist --no-interaction --no-progress --with "illuminate/support:^$LARAVEL.0" --with "orchestra/testbench:^$TESTBENCH.0"
 
+      # `composer show` takes one package (and an optional version), so each
+      # package is shown on its own.
       - name: Installed versions
-        run: composer show laravel/framework orchestra/testbench phpunit/phpunit | grep -E '^(name|versions)'
+        run: |
+          for package in laravel/framework orchestra/testbench phpunit/phpunit; do
+            composer show "$package" | grep -E '^(name|versions) +:'
+          done
 
       - name: Run the test suite
         run: vendor/bin/phpunit
