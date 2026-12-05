@@ -1,5 +1,11 @@
 # Laravel Migration Utilities
 
+[![Tests](https://img.shields.io/github/actions/workflow/status/paper-leaf-tech/laravel-migration/tests.yml?branch=main&label=tests)](https://github.com/paper-leaf-tech/laravel-migration/actions/workflows/tests.yml)
+[![Latest version](https://img.shields.io/packagist/v/paper-leaf-tech/laravel-migration)](https://packagist.org/packages/paper-leaf-tech/laravel-migration)
+[![Total downloads](https://img.shields.io/packagist/dt/paper-leaf-tech/laravel-migration)](https://packagist.org/packages/paper-leaf-tech/laravel-migration)
+[![PHP version](https://img.shields.io/packagist/php-v/paper-leaf-tech/laravel-migration)](https://packagist.org/packages/paper-leaf-tech/laravel-migration)
+[![License](https://img.shields.io/packagist/l/paper-leaf-tech/laravel-migration)](LICENSE.md)
+
 A Laravel package to simplify the process of running repeatable data migrations and tracking migrated records. This package provides developer-friendly commands and utilities to help manage migration logic with safety and traceability.
 
 ## ✨ Features
@@ -12,8 +18,8 @@ A Laravel package to simplify the process of running repeatable data migrations 
 
 - Laravel 11, 12 or 13 (the suite runs against all three)
 - PHP 8.2+
-- A queue connection whose driver is `database` or `redis`. These are the only two drivers the command's queue-wait logic understands. The driver is read from `queue.connections.{name}.driver`, so the connection's name does not matter; any other driver is rejected before a migration starts.
-- If using a database queue the [jobs table](https://laravel.com/docs/12.x/queues#driver-prerequisites) must be present. A redis queue can ignore this requirement.
+- A queue connection whose driver is `database` or `redis`. These are the only two drivers the command's queue-wait logic understands. The driver is read from `queue.connections.{name}.driver`, so the connection's name does not matter; any other driver is rejected before a migration starts, with an error naming the connection and its driver.
+- If using a database queue the [jobs table](https://laravel.com/docs/12.x/queues#driver-prerequisites) must be present. A redis queue can ignore this requirement. Both the phpredis extension and `predis/predis` work as the Redis client; the reachability check accepts whichever reply the client gives to a ping.
 - A source and destination on any of MySQL, MariaDB, PostgreSQL or SQLite, in any combination. See [Source and destination databases](#-source-and-destination-databases).
 
 ## 🗄 Source and destination databases
@@ -39,7 +45,7 @@ Every identifier in the chunk SQL is quoted by the source connection's own query
 | PostgreSQL, SQLite, SQL Server | Table `user_account` in schema (or attached database) `legacy`. |
 | MySQL, MariaDB | One table literally named `legacy.user_account`, as in every earlier version. |
 
-The MySQL reading is kept for compatibility with legacy tables that have a dot in their name. A schema qualifier is not part of the alias prefix: on PostgreSQL, `legacy.user_account`'s columns are aliased `U_A_*`.
+The MySQL reading is kept for compatibility with legacy tables that have a dot in their name. From Laravel 12 the framework's schema builder reads every dotted name as `schema.table`, MySQL and MariaDB included, so such a table could not be inspected and the package built invalid SQL for it. The package now reads these tables' columns and indexes itself, so a dotted name stays one table on Laravel 11, 12 and 13. A schema qualifier is not part of the alias prefix: on PostgreSQL, `legacy.user_account`'s columns are aliased `U_A_*`.
 
 **Alias case.** PostgreSQL folds unquoted identifiers to lower case, so a legacy schema created as `USER_ACCOUNT.USER_ID` without quotes reads back as `user_account.user_id`. To keep job code written against the legacy names working, aliases on a PostgreSQL source are upper-cased by default (`$item->U_A_USER_ID`). Every other driver keeps the case the catalog reports, as before. Set `alias_case` (or `MIGRATION_ALIAS_CASE`) to `upper`, `lower` or `preserve` to choose explicitly. Aliases are always quoted, so the case they are built in is the case your job sees.
 
@@ -257,7 +263,23 @@ Two things worth knowing:
 
 Chunk composition differs from versions before `1.1.0`. Upgrade between full migration runs, not partway through one.
 
+**A source table that cannot be found stops the run before anything is dispatched.** The columns of the table, and of every joined table, are read before any chunk is planned. If one has no columns, or cannot be inspected, the command reports `Table "X" was not found on connection "Y", has no columns, or could not be inspected (see the log).` and exits non-zero. The schema is read once per table per run and is not cached between runs, so creating the table (or restoring the source) and running again works without clearing anything.
+
 **Chunks are planned in the command process, not in a queued job.** Planning a large table takes longer than a worker's `--timeout` and longer than the connection's `retry_after`, and a released planning job re-dispatches chunks it had already dispatched — migrating those rows twice. Planning in the command removes that failure mode, and lets the command report row and job counts per table as it goes. Chunk jobs themselves are pushed to the queue in bulk: one multi-row insert per 500 jobs for the database driver, one pipelined transaction for Redis.
+
+## 🔁 Chunk transactions and retries
+
+Each chunk job runs inside one database transaction, on the connection its writer targets (the application's default connection unless the job overrides `writer()`). The writer is insert-only, so a chunk that failed partway and was retried would otherwise write the rows it had already written a second time. With the transaction, a failed or killed attempt leaves nothing behind and the retry starts clean.
+
+The transaction does not make a chunk exactly-once in every case. If a second worker picks the chunk up while the first is still running it, which happens when the first runs longer than the queue connection's `retry_after`, both attempts run to completion and both commit, and the rows are written twice. The transaction also covers only writes on the writer's connection: writes on other connections, and side effects such as mail or dispatched jobs, are not rolled back. The cost is one transaction held open, with its locks, for the length of the chunk.
+
+A job can opt out by overriding the property:
+
+```php
+protected bool $transactional = false;
+```
+
+The chunk then runs without a transaction, as it did before 2.4.0, and a retry after a partial failure is the job's own problem.
 
 ## 🚨 When jobs fail
 
@@ -267,7 +289,11 @@ While it waits for a group to drain, the command watches `failed_jobs` for the m
 2 job(s) failed on the "migrations" queue. Inspect them with `php artisan queue:failed`.
 ```
 
-Without a `failed_jobs` table there is nothing to watch, and failures are invisible — a migration can lose thousands of chunks and still look like it succeeded. Run `php artisan make:queue-failed-table` if your app has no such table.
+Without a `failed_jobs` table there is nothing to watch, and failures are invisible — a migration can lose thousands of chunks and still look like it succeeded. Run `php artisan make:queue-failed-table` if your app has no such table. A failed-jobs connection that is configured but cannot be read (`queue.failed.database`) is reported before the run starts rather than treated as zero failures.
+
+**Stall warning.** If the queue's depth has not changed for five minutes while the command waits, it prints `The "migrations" queue on the "redis" connection has not changed in 5 minutes. No worker appears to be processing it, or a single job is running long. Still waiting.` and keeps waiting. It warns once per stalled stretch, and again only if the depth changes and then stalls again. The count includes delayed and reserved jobs on that queue, so a count that never reaches zero can also mean something other than this migration is on it.
+
+An after-job whose class does not exist is rejected before the run starts, and an after-job that fails makes the command exit non-zero instead of being passed over. Every class in `table_job_mapping` must extend `PaperleafTech\LaravelMigration\Jobs\BaseMigrationJob`; one that does not is rejected before the run starts.
 
 ## 🤖 For AI agents
 
@@ -296,13 +322,31 @@ composer test
 
 The suite runs against in-memory SQLite via `orchestra/testbench`; no application or database setup is required. SQLite is a non-MySQL source, so the suite also checks that no MySQL-only quoting reaches the source; MySQL and PostgreSQL quoting is checked against their grammars without a server.
 
-To also read a real PostgreSQL table through the package, point the optional test at one. It makes its session read-only and creates nothing:
+### Integration tests
+
+Three further test classes run against real servers. Each is skipped unless its environment variables are set, so `composer test` still needs nothing but SQLite.
+
+| Test | Variables | Notes |
+| --- | --- | --- |
+| `PostgresSourceTest` | `MIGRATION_TEST_PGSQL_URL`, `MIGRATION_TEST_PGSQL_TABLE` | Reads one existing table. The session is read-only and nothing is created. |
+| `MySqlSourceTest` | `MIGRATION_TEST_MYSQL_URL` | MySQL or MariaDB. Creates and drops its own `lm_it_*` tables, so point it at a disposable database. |
+| `RedisQueueTest` | `MIGRATION_TEST_REDIS_HOST`, `MIGRATION_TEST_REDIS_PORT`; optional `MIGRATION_TEST_REDIS_DATABASE` (default `5`), `REDIS_CLIENT` (`phpredis` or `predis`) | Flushes the one database index named, before and after. `REDIS_CLIENT` defaults to phpredis when the extension is loaded, otherwise predis. |
 
 ```bash
 MIGRATION_TEST_PGSQL_URL=pgsql://user:secret@127.0.0.1:5432/legacy \
 MIGRATION_TEST_PGSQL_TABLE=some_schema.some_table \
 vendor/bin/phpunit --filter PostgresSourceTest
+
+MIGRATION_TEST_MYSQL_URL=mysql://root:secret@127.0.0.1:3306/scratch \
+vendor/bin/phpunit --filter MySqlSourceTest
+
+MIGRATION_TEST_REDIS_HOST=127.0.0.1 MIGRATION_TEST_REDIS_PORT=6379 REDIS_CLIENT=predis \
+vendor/bin/phpunit --filter RedisQueueTest
 ```
+
+### Continuous integration
+
+`.github/workflows/tests.yml` runs the suite on PHP 8.2 to 8.6 against Laravel 11, 12 and 13 (8.2 with 13 is excluded, because Laravel 13 requires PHP 8.3), plus a lowest-dependencies run on Laravel 11. A separate integration job runs on PHP 8.5 against MariaDB, MySQL, PostgreSQL and Redis, once with phpredis and once with predis.
 
 ## ⁉️ Common Issues
 

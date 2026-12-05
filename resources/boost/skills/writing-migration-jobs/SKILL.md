@@ -138,6 +138,26 @@ A level whose ids are needed downstream still has to be written explicitly with
 The writer is insert-only. It assumes each run starts from a fresh destination,
 which is what makes a legacy id enough to identify a row.
 
+## Each chunk runs in a transaction
+
+`handle()` wraps the chunk, including the final flush of buffered writes, in one
+transaction on the writer's connection. The writer is insert-only, so without
+it a chunk that failed partway and was retried would write its first rows
+twice; with it, a failed or killed attempt leaves nothing behind.
+
+It covers only writes on that connection. Writes on another connection, and
+side effects such as mail or dispatched jobs, are not rolled back. It also does
+not stop a second worker from running the same chunk if the first is still
+going past the queue connection's `retry_after`: both commit. A chunk that
+holds locks for a long time is the cost.
+
+If a job must write outside its writer's connection, or cannot afford one long
+transaction, opt out on the job class and make its writes safe to repeat:
+
+```php
+protected bool $transactional = false;
+```
+
 ## Do not
 
 - **Do not save one model per row** inside `handleItem()` when the rows could be

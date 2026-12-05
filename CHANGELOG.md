@@ -2,6 +2,44 @@
 
 All notable changes to `laravel-migration` will be documented in this file
 
+## 2.4.0
+
+### Fixed
+
+- A MySQL or MariaDB table whose name contains a dot works again on Laravel 12 and 13. From Laravel 12 the framework's schema builder reads every dotted name as `schema.table`, so a table literally named `LEGACY.USERS` was looked up as `USERS` in database `LEGACY`, came back with no columns, and the package then produced invalid SQL. On these drivers the package now reads columns and indexes itself with the whole name, so behaviour is the same on Laravel 11, 12 and 13.
+- Source schema is no longer cached across runs. It was stored in the application cache with no expiry, so a table created or altered after a first failed or stale run kept being reported as it had been. The schema is now read once per table per run.
+- A table that does not exist on the source (or a joined table that does not) stops the run before any chunk is planned, with `Table "X" was not found on connection "Y", has no columns, or could not be inspected (see the log).` and a non-zero exit, instead of failing later in chunk SQL.
+- The Redis reachability check reads the ping reply for both clients. A phpredis reply that was not a boolean was judged by whether Predis was installed, so it could fail without predis present; the check now accepts `true`, a `PONG` string, or a predis status object, and a ping that throws is reported as "Redis server is not reachable or not running" instead of a stack trace.
+- A queue connection is judged by its configured driver, not by its name. A redis queue under a name other than `redis` is accepted, and a connection named `redis` whose driver is something else is rejected. The error names the connection and its driver.
+- An after-job that fails now makes the command exit non-zero, and an after-job class that does not exist is reported before the run starts instead of being skipped.
+- A `queue.failed.database` connection that cannot be read is reported before the run starts. It was treated as zero failed jobs.
+- Chunk and boundary queries refuse to be built with bound parameters, which would have been dropped when the SQL was inlined, rather than silently selecting nothing.
+- A single-table run now goes through the same planning, progress and summary path as `--all`, and the command's configuration is reloaded on every run, so a second `Artisan::call('migration:run')` in one process sees current config.
+
+### Added
+
+- Each chunk job runs in a database transaction on its writer's connection, so a failed or killed attempt leaves nothing behind and the retry starts clean. It does not prevent duplicates when a second worker takes a chunk while the first is still running past the queue connection's `retry_after`: both then commit. Set `protected bool $transactional = false;` on a job to opt out. See "Chunk transactions and retries" in the README.
+- A warning, once per stalled stretch, when the queue depth has not changed for five minutes while the command waits. The wait continues.
+- Mapped job classes are validated before a run: each must exist and extend `BaseMigrationJob`.
+- GitHub Actions: the suite runs on PHP 8.2 to 8.6 against Laravel 11, 12 and 13, plus a lowest-dependencies run on Laravel 11, and an integration job on PHP 8.5 against MariaDB, MySQL, PostgreSQL and Redis (phpredis and predis).
+- Env-gated integration tests for MySQL/MariaDB (`MIGRATION_TEST_MYSQL_URL`) and Redis (`MIGRATION_TEST_REDIS_HOST`, `MIGRATION_TEST_REDIS_PORT`, `MIGRATION_TEST_REDIS_DATABASE`, `REDIS_CLIENT`). They are skipped by default; the suite still needs nothing but SQLite. `predis/predis` is a dev dependency.
+- README badges, and a README section on running the integration tests.
+
+### Changed
+
+- The package description in `composer.json` now says what the package does.
+- `MigrationCommand::$dependancyMapping` is renamed `$dependencyMapping`.
+- `MigrationJobSpawner` is marked `@internal`.
+
+### Compatibility
+
+- **Chunk jobs are transactional by default.** A job that writes to a connection other than its writer's, or relies on rows being visible to other connections before the chunk ends, should set `$transactional = false`.
+- **Mapped job classes must extend `BaseMigrationJob`.** The generated stub already does; it no longer implements `MigrationJobInterface`, which is now documented as optional.
+- **Queue support is judged by driver.** Only `database` and `redis` drivers are accepted, whatever the connection is called. A connection that was accepted only because it was named `redis` or `database` is now rejected.
+- **The source schema is no longer cached across runs.** There is one schema read per table per run, and nothing is written to the application cache.
+- **`MigrationJobSpawner` is no longer queueable.** It no longer implements `ShouldQueue` or uses the queue traits, so `MigrationJobSpawner::dispatch()` and `onQueue()` are gone. The command has planned chunks in process since 2.0.0.
+- A failing after-job now makes the run exit non-zero, and an unreadable failed-jobs connection is reported before the run starts; a run in either state previously reported success or counted zero failures.
+
 ## 2.3.0
 
 Any source driver now works with any destination driver: MySQL/MariaDB, PostgreSQL and SQLite on either side.

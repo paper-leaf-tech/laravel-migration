@@ -1,6 +1,6 @@
 {
   "name": "paper-leaf-tech/laravel-migration",
-  "description": "A package to manage Laravel Migrations",
+  "description": "Migrate data from a legacy database into a Laravel application through queued, chunked jobs",
   "license": "MIT",
   "authors": [
     {
