@@ -105,6 +105,11 @@ class MigrationJobSpawner
 
         $this->assertSelectedColumnsExist();
 
+        // Here rather than when the first chunk query is shipped, so a bound
+        // constraint is a command error on the offset path too, which ships
+        // no SQL until handle().
+        $this->assertConstraintsAreUnbound();
+
         // Keyset chunking gets its totals from the boundary query, which walks
         // the key column once and reports both the boundaries and the distinct
         // key count. Only the offset fallback needs a separate count.
@@ -257,17 +262,40 @@ class MigrationJobSpawner
     }
 
     /**
+     * Refuse constraints that carry bindings before any chunk is planned.
+     *
+     * No configuration produces one: wheres are applied with whereRaw() and
+     * joins compare columns. This guards against a future change, or a
+     * subclass overriding applyConstraints(), that adds a bound value.
+     *
+     * @throws \InvalidArgumentException
+     */
+    protected function assertConstraintsAreUnbound(): void
+    {
+        $query = DB::connection($this->conn)->table($this->table_expr);
+
+        $this->applyConstraints($query);
+
+        $this->shippableSql($query);
+    }
+
+    /**
      * The query's SQL, for statements that are sent without bindings.
      *
      * Both the chunk queries and the boundary query are shipped as bare SQL,
      * so a bound value would be dropped and the query would silently match the
      * wrong rows (on the boundary query, usually none, giving zero chunks).
      * Constraints must be raw predicates with the values inlined.
+     *
+     * InvalidArgumentException rather than LogicException because the
+     * command's makeSpawner() reports that one as a clean error.
+     *
+     * @throws \InvalidArgumentException
      */
     protected function shippableSql(Builder $query): string
     {
         if ($query->getBindings() !== []) {
-            throw new \LogicException(
+            throw new \InvalidArgumentException(
                 'Queries are shipped as SQL without their bindings, so a bound value would be silently lost. '
                 .'Express constraints as raw predicates with the values inlined.'
             );

@@ -42,13 +42,13 @@ their rows being visible before the chunk ends, or if you extend
 - An after-job that fails now makes the command exit non-zero, and an after-job class that does not exist is reported before an `--all` run starts instead of being skipped. Only `--all` runs after jobs, so a single-table run does not check them.
 - A `queue.failed.database` connection that cannot be read is reported before a run that will wait on the queue starts. It was treated as zero failed jobs. A run that does not wait (`--sync`, `--no-wait`, `--dry-run`, or a single table without `--queue`) never reads it and does not check it.
 - `migration:run TABLE --queue` whose table cannot be planned stops at the error, as the in-process run does, instead of also printing "Migrated 0 rows from 0 tables in 0 jobs".
-- Chunk and boundary queries refuse to be built with bound parameters, which would have been dropped when the SQL was inlined, rather than silently selecting nothing.
 - A single-table run now goes through the same planning, progress and summary path as `--all`, and the command's configuration is reloaded on every run, so a second `Artisan::call('migration:run')` in one process sees current config.
 
 ### Added
 
 - A warning, once per stalled stretch, when the queue depth has not changed for five minutes while the command waits. The wait continues.
 - Mapped job classes are validated before a run: each must exist and extend `BaseMigrationJob`.
+- A guard against bound parameters in the chunk and boundary queries, which are shipped as SQL without their bindings. No configuration can produce one today (mapping `wheres` are applied with `whereRaw()` and joins compare columns), so nothing users could hit is fixed; it stops a future change, or a `MigrationJobSpawner` subclass that adds a bound constraint, from silently dropping the value. The spawner refuses such a constraint when it is built, and the command reports it as an error before any chunk is planned.
 - GitHub Actions: the suite runs on PHP 8.2 to 8.6 against Laravel 11, 12 and 13, plus a lowest-dependencies run on Laravel 11, and an integration job on PHP 8.5 against MariaDB, MySQL, PostgreSQL and Redis (phpredis and predis). It runs on pushes to `main` and on pull requests, cancels a run a newer push supersedes, and checks formatting with Pint pinned to an exact version.
 - Env-gated integration tests for MySQL/MariaDB (`MIGRATION_TEST_MYSQL_URL`) and Redis (`MIGRATION_TEST_REDIS_HOST`, `MIGRATION_TEST_REDIS_PORT`, `MIGRATION_TEST_REDIS_DATABASE`, `REDIS_CLIENT`). They are skipped by default; the suite still needs nothing but SQLite. `predis/predis` is a dev dependency.
 - README badges, and a README section on running the integration tests.

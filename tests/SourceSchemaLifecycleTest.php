@@ -6,7 +6,6 @@ use Illuminate\Database\Query\Builder;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
 use InvalidArgumentException;
-use LogicException;
 use PaperleafTech\LaravelMigration\Commands\MigrationCommand;
 use PaperleafTech\LaravelMigration\Jobs\MigrationJobSpawner;
 use PaperleafTech\LaravelMigration\Tests\Fixtures\RecordingJob;
@@ -153,29 +152,40 @@ class SourceSchemaLifecycleTest extends TestCase
         $this->assertFalse(cache()->has('laravel-migration:schema:migration:USERS:columns'));
     }
 
-    public function test_a_bound_constraint_is_refused_rather_than_silently_dropped(): void
+    /**
+     * No configuration produces a binding today: wheres are applied with
+     * whereRaw() and joins compare columns. This guards against a future
+     * change, or a subclass, that adds one.
+     *
+     * No primary key, so the offset fallback runs its count with real
+     * bindings and only ships SQL once handle() builds the chunk queries. The
+     * spawner has to refuse in its constructor anyway, where the command's
+     * makeSpawner() turns an InvalidArgumentException into a clean error,
+     * rather than in handle(), where it would surface as a stack trace.
+     */
+    public function test_a_bound_constraint_is_refused_before_any_chunk_is_planned(): void
     {
         Schema::connection('migration')->create('USERS', function ($table) {
             $table->integer('ID');
         });
 
-        // No primary key, so the offset fallback runs its count with real
-        // bindings and then builds chunk queries that carry them. A chunk
-        // query is only built when there is at least one row.
         DB::connection('migration')->table('USERS')->insert(['ID' => 1]);
 
-        $spawner = new class(RecordingJob::class, 'migration', 'USERS', MigrationCommand::getTableNameExpression('USERS'), [], [], 100, true) extends MigrationJobSpawner
-        {
-            protected function applyConstraints(Builder $query): void
+        try {
+            new class(RecordingJob::class, 'migration', 'USERS', MigrationCommand::getTableNameExpression('USERS'), [], [], 100, true) extends MigrationJobSpawner
             {
-                $query->where('ID', '>', 0);
-            }
-        };
+                protected function applyConstraints(Builder $query): void
+                {
+                    $query->where('ID', '>', 0);
+                }
+            };
+        } catch (InvalidArgumentException $e) {
+            $this->assertStringContainsString('without their bindings', $e->getMessage());
 
-        $this->expectException(LogicException::class);
-        $this->expectExceptionMessage('without their bindings');
+            return;
+        }
 
-        $spawner->handle();
+        $this->fail('The spawner must refuse a bound constraint when it is built, before handle() plans any chunk.');
     }
 
     public function test_a_bound_constraint_is_refused_on_the_keyset_boundary_query(): void
@@ -186,7 +196,7 @@ class SourceSchemaLifecycleTest extends TestCase
 
         DB::connection('migration')->table('USERS')->insert(['ID' => 1]);
 
-        $this->expectException(LogicException::class);
+        $this->expectException(InvalidArgumentException::class);
         $this->expectExceptionMessage('without their bindings');
 
         new class(RecordingJob::class, 'migration', 'USERS', MigrationCommand::getTableNameExpression('USERS'), [], [], 100, true) extends MigrationJobSpawner
