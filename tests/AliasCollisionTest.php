@@ -51,6 +51,18 @@ class AliasCollisionTest extends TestCase
         }
     }
 
+    public function test_a_collision_on_the_base_key_says_it_is_always_selected_and_points_to_a_view(): void
+    {
+        try {
+            $this->spawn(joins: [$this->unitsJoin()], columns: ['UNITS.ID']);
+            $this->fail('Expected the colliding aliases to be refused.');
+        } catch (InvalidArgumentException $e) {
+            $this->assertStringContainsString('USERS.ID', $e->getMessage());
+            $this->assertStringContainsString('always selected', $e->getMessage());
+            $this->assertStringContainsString('view', $e->getMessage());
+        }
+    }
+
     public function test_a_projection_that_selects_one_column_of_each_pair_is_accepted(): void
     {
         $spawner = $this->spawn(joins: [$this->unitsJoin()], columns: ['USERS.NAME', 'UNITS.USER_ID']);

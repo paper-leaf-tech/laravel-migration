@@ -94,7 +94,7 @@ class JoinOrderingTest extends TestCase
         $this->assertSame('"USERS"."ID" asc', $order);
 
         Log::shouldHaveReceived('warning')
-            ->withArgs(fn (string $message): bool => str_contains($message, 'joined table "ORDERS" has no primary key')
+            ->withArgs(fn (string $message): bool => str_contains($message, 'is joined to table "ORDERS", which has no primary key')
                 && str_contains($message, 'not ordered deterministically'))
             ->once();
     }

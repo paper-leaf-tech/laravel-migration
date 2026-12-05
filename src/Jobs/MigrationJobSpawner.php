@@ -591,13 +591,26 @@ class MigrationJobSpawner
      *
      * Known limitation: PostgreSQL reports a partial unique index like a full
      * one, so one that only covers some rows can be picked although it is not
-     * a true key.
+     * a true key. Laravel's PostgreSQL and MySQL index readers also drop
+     * expression parts, so UNIQUE (TENANT_ID, lower(EMAIL)) is reported as
+     * the columns [TENANT_ID] and can be chosen as a key it is not.
      *
      * @return array<int, string> Empty when the table has no usable key.
      */
     protected function resolvePrimaryKeyColumns(): array
     {
         $indexes = $this->sourceIndexes($this->table);
+
+        // Not a key-less table: an unreadable index list would otherwise run
+        // a keyed table as one job and log that it has no primary key.
+        if (isset($this->schemaFailures['indexes'][$this->table])) {
+            throw new \InvalidArgumentException(sprintf(
+                'Table "%s" on connection "%s" could not have its indexes read (see the log). Inspection failed: %s',
+                $this->table,
+                $this->conn,
+                $this->schemaFailures['indexes'][$this->table]->getMessage()
+            ));
+        }
 
         $primary = collect($indexes)
             ->first(fn (array $index): bool => ($index['primary'] ?? false) === true);
@@ -736,7 +749,7 @@ class MigrationJobSpawner
 
             if ($primary === null) {
                 $this->warn(sprintf(
-                    'joined table "%s" has no primary key, so rows from it that share a base key are not ordered deterministically and may be processed twice or skipped',
+                    'is joined to table "%s", which has no primary key, so rows from it that share a base key are not ordered deterministically and may be processed twice or skipped',
                     $joinTable
                 ));
 
@@ -845,6 +858,8 @@ class MigrationJobSpawner
         }
 
         $collisions = [];
+        $keyCollisions = [];
+        $otherCollisions = 0;
 
         foreach ($groups as $key => $members) {
             if (count($members) < 2) {
@@ -857,17 +872,45 @@ class MigrationJobSpawner
 
             $truncated = count(array_unique(array_column($members, 1))) > 1;
 
+            // The base key is selected whatever the "columns" setting says,
+            // so for these groups that setting cannot be the way out.
+            $baseKeys = array_values(array_intersect(
+                array_column($members, 0),
+                array_map(fn (string $column): string => "{$this->table}.{$column}", $this->primaryKeyColumns)
+            ));
+
+            if ($baseKeys === []) {
+                $otherCollisions++;
+            } else {
+                $keyCollisions = array_merge($keyCollisions, $baseKeys);
+            }
+
             $collisions[] = $truncated
                 ? sprintf('%s collide after PostgreSQL truncates their aliases to 63 bytes (%s)', $list, $key)
                 : sprintf('%s as %s', $list, $key);
         }
 
         if ($collisions !== []) {
+            $advice = [];
+
+            if ($otherCollisions > 0) {
+                $advice[] = 'Use the table\'s "columns" setting to select only one of each pair.';
+            }
+
+            if ($keyCollisions !== []) {
+                $advice[] = sprintf(
+                    '%s %s always selected, so the "columns" setting cannot remove %s; expose the other table\'s column under a different name through a source view.',
+                    implode(', ', array_unique($keyCollisions)),
+                    count(array_unique($keyCollisions)) === 1 ? 'is' : 'are',
+                    count(array_unique($keyCollisions)) === 1 ? 'it' : 'them'
+                );
+            }
+
             throw new \InvalidArgumentException(sprintf(
-                'Table "%s" selects columns that share an alias, so one value would silently overwrite the other: %s. '
-                .'Use the table\'s "columns" setting to select only one of each pair.',
+                'Table "%s" selects columns that share an alias, so one value would silently overwrite the other: %s. %s',
                 $this->table,
-                implode('; ', $collisions)
+                implode('; ', $collisions),
+                implode(' ', $advice)
             ));
         }
     }

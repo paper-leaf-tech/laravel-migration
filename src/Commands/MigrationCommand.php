@@ -841,14 +841,15 @@ class MigrationCommand extends Command
     }
 
     /**
-     * A table with no key to split by is one job, which a large table can run
-     * past the worker timeout.
+     * A table with no key to split by is one job carrying every row, so a
+     * large one can run out of time or memory as a single job. An empty table
+     * plans no job and has nothing to warn about.
      */
     protected function warnIfSingleChunk(string $table, MigrationJobSpawner $job): void
     {
-        if ($job->singleChunk) {
+        if ($job->singleChunk && $job->jobCount > 0) {
             $this->warn(sprintf(
-                '%s has no primary key or non-null unique index, so it runs as one job and a large table can outlast the worker timeout.',
+                '%s has no primary key or non-null unique index, so it runs as one job holding every row, and a large table can run out of time or memory.',
                 $table
             ));
         }

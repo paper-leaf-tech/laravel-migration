@@ -106,6 +106,24 @@ class SourceSchemaLifecycleTest extends TestCase
         };
     }
 
+    public function test_a_failed_index_read_on_the_base_table_is_an_error_not_a_keyless_table(): void
+    {
+        Schema::connection('migration')->create('USERS', function ($table) {
+            $table->integer('ID')->primary();
+        });
+
+        $this->expectException(InvalidArgumentException::class);
+        $this->expectExceptionMessage('Table "USERS" on connection "migration" could not have its indexes read (see the log). Inspection failed: SQLSTATE[42000]: SHOW command denied');
+
+        new class(RecordingJob::class, 'migration', 'USERS', MigrationCommand::getTableNameExpression('USERS'), [], [], 100, true) extends MigrationJobSpawner
+        {
+            protected function sourceIndexes(string $table): array
+            {
+                return $this->rememberSchema($table, 'indexes', fn (): array => throw new \RuntimeException('SQLSTATE[42000]: SHOW command denied'));
+            }
+        };
+    }
+
     public function test_a_table_that_simply_has_no_columns_keeps_the_plain_error(): void
     {
         try {

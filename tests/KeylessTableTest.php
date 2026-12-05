@@ -96,8 +96,7 @@ class KeylessTableTest extends TestCase
 
         $output = $this->runMigration(['--all' => true, '--dry-run' => true]);
 
-        $this->assertStringContainsString('LEDGER', $output);
-        $this->assertStringContainsString('runs as one job', $output);
+        $this->assertStringContainsString('LEDGER has no primary key or non-null unique index, so it runs as one job', $output);
     }
 
     public function test_a_normal_run_warns_that_a_keyless_table_runs_as_one_job(): void
@@ -106,8 +105,16 @@ class KeylessTableTest extends TestCase
 
         $output = $this->runMigration(['--all' => true, '--sync' => true]);
 
-        $this->assertStringContainsString('LEDGER', $output);
-        $this->assertStringContainsString('runs as one job', $output);
+        $this->assertStringContainsString('LEDGER has no primary key or non-null unique index, so it runs as one job', $output);
+    }
+
+    public function test_an_empty_keyless_table_gets_no_single_job_warning(): void
+    {
+        $this->createLedger(fn ($t) => $t->integer('NUM'), rows: 0);
+
+        $output = $this->runMigration(['--all' => true, '--dry-run' => true]);
+
+        $this->assertStringNotContainsString('runs as one job', $output);
     }
 
     public function test_a_table_with_a_usable_key_gets_no_single_job_warning(): void
