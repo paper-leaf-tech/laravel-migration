@@ -1,8 +1,16 @@
 name: tests
 
+# Pushes to main, and pull requests. A push to a PR's branch triggers only
+# the pull_request run, so the matrix does not run twice for it.
 on:
   push:
+    branches: [main]
   pull_request:
+
+# A newer push to the same branch or PR cancels the run it supersedes.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
@@ -177,8 +185,15 @@ jobs:
           coverage: none
           tools: composer:v2
 
+      # Pint is pinned to an exact version so a new Pint release, which can
+      # change its rules, cannot fail this job with no code change. To bump
+      # it, update the version here, run `vendor/bin/pint` locally at that
+      # version, and commit any reformatting with the bump.
       - name: Install dependencies
-        run: composer update --prefer-stable --prefer-dist --no-interaction --no-progress
+        run: composer update --prefer-stable --prefer-dist --no-interaction --no-progress --with "laravel/pint:1.32.1"
+
+      - name: Pint version
+        run: vendor/bin/pint --version
 
       - name: Check formatting
         run: vendor/bin/pint --test
