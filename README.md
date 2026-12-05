@@ -139,6 +139,8 @@ Chunk queries select every column of the source table (and of any joined tables)
 | `USERS` | `FNAME` | `$item->U_FNAME` |
 | `USER_COMPANY` | `NAME` | `$item->U_C_NAME` |
 
+Two selected columns must not end up with the same alias: `USERS.NAME` and `UNITS.NAME` would both be `U_NAME`, and `$item->U_NAME` would hold only one of the values. The run stops before anything is dispatched and names the colliding columns; use the table's `columns` setting (below) to select only one of each pair. On a PostgreSQL source, aliases that differ only after the 63rd byte collide too.
+
 By default every column of the source table (and of any joined table) is selected, which is wasteful on wide legacy tables — each column is read from the source and carried in every chunk job's queue payload. Restrict the select with a `columns` key in the mapping:
 
 ```php

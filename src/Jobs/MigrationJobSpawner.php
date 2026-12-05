@@ -104,6 +104,7 @@ class MigrationJobSpawner
         $this->keyColumn = $this->resolveKeyColumn();
 
         $this->assertSelectedColumnsExist();
+        $this->assertAliasesAreUnique();
 
         // Here rather than when the first chunk query is shipped, so a bound
         // constraint is a command error on the offset path too, which ships
@@ -682,11 +683,78 @@ class MigrationJobSpawner
             $columns[] = new Expression(sprintf(
                 '%s as %s',
                 $identifiers->column($table, $column),
-                $identifiers->alias($identifiers->caseAlias($this->aliasPrefix($table).'_'.$column))
+                $identifiers->alias($this->columnAlias($table, $column))
             ));
         }
 
         return $columns;
+    }
+
+    /**
+     * The alias a column is selected under, before quoting. The one place it
+     * is built, so the select list and the collision check cannot drift apart.
+     */
+    protected function columnAlias(string $table, string $column): string
+    {
+        return $this->identifiers()->caseAlias($this->aliasPrefix($table).'_'.$column);
+    }
+
+    /**
+     * Refuse a select in which two columns share an alias.
+     *
+     * Aliases are only table initials plus the column name, so USERS.NAME and
+     * UNITS.NAME are both U_NAME, and the select would carry both while
+     * $item->U_NAME silently held whichever value the driver kept. PostgreSQL
+     * also truncates identifiers to 63 bytes, which makes two long aliases
+     * that differ only after that point collide the same way. Checked here, in
+     * the command, so nothing is dispatched.
+     */
+    protected function assertAliasesAreUnique(): void
+    {
+        $driver = DB::connection($this->conn)->getDriverName();
+        $groups = [];
+
+        foreach ($this->selectedColumns() as [$table, $column]) {
+            $alias = $this->columnAlias($table, $column);
+            $groups[$this->aliasComparisonKey($driver, $alias)][] = ["{$table}.{$column}", $alias];
+        }
+
+        $collisions = [];
+
+        foreach ($groups as $key => $members) {
+            if (count($members) < 2) {
+                continue;
+            }
+
+            $names = array_column($members, 0);
+            $last = array_pop($names);
+            $list = ($names === [] ? '' : implode(', ', $names).' and ').$last;
+
+            $truncated = count(array_unique(array_column($members, 1))) > 1;
+
+            $collisions[] = $truncated
+                ? sprintf('%s collide after PostgreSQL truncates their aliases to 63 bytes (%s)', $list, $key)
+                : sprintf('%s as %s', $list, $key);
+        }
+
+        if ($collisions !== []) {
+            throw new \InvalidArgumentException(sprintf(
+                'Table "%s" selects columns that share an alias, so one value would silently overwrite the other: %s. '
+                .'Use the table\'s "columns" setting to select only one of each pair.',
+                $this->table,
+                implode('; ', $collisions)
+            ));
+        }
+    }
+
+    /**
+     * What two aliases are compared by. PostgreSQL keeps only the first 63
+     * bytes of an identifier; every other driver keeps the whole alias, and
+     * compares it case-sensitively because aliases are always quoted.
+     */
+    protected function aliasComparisonKey(string $driver, string $alias): string
+    {
+        return $driver === 'pgsql' ? substr($alias, 0, 63) : $alias;
     }
 
     /**

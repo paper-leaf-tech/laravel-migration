@@ -2,6 +2,12 @@
 
 All notable changes to `laravel-migration` will be documented in this file
 
+## Unreleased
+
+### Breaking changes
+
+- **Two selected columns that share an alias now stop the run before anything is dispatched.** A column is aliased as the initials of its table name plus the column name, so `USERS.NAME` and `UNITS.NAME` are both `U_NAME`, and the job saw whichever value the driver kept. The command now refuses that select with an error naming the colliding `table.column` pairs and the alias. A select-everything join that collides on columns the job never read used to run and now stops; add a `columns` setting that selects only one column of each pair. On a PostgreSQL source, aliases are compared by their first 63 bytes, because PostgreSQL truncates longer identifiers.
+
 ## 3.0.0
 
 Chunk jobs now run in a transaction (except on SQLite destinations), the
