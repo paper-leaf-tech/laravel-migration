@@ -167,8 +167,10 @@ class MigrationCommand extends Command
             return false;
         }
 
-        if ($driver === 'redis' && ! $this->redisIsReachable()) {
-            $this->error('Redis server is not reachable or not running.');
+        if ($driver === 'redis' && ! $this->redisIsReachable($cause)) {
+            $this->error($cause === null
+                ? 'Redis server is not reachable or not running.'
+                : 'Redis server is not reachable or not running: '.$cause->getMessage());
 
             return false;
         }
@@ -652,13 +654,18 @@ class MigrationCommand extends Command
 
     /**
      * Whether the queue's Redis server answers a ping. A connection failure
-     * is an unreachable server, not a stack trace.
+     * is an unreachable server, not a stack trace; it is handed back through
+     * $cause so the error can say why (refused, auth, unknown host).
      */
-    protected function redisIsReachable(): bool
+    protected function redisIsReachable(?\Throwable &$cause = null): bool
     {
+        $cause = null;
+
         try {
             return $this->isRedisPong($this->redisQueueConnection()->ping());
         } catch (\Throwable $e) {
+            $cause = $e;
+
             return false;
         }
     }

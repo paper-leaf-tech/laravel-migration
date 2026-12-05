@@ -71,7 +71,17 @@ class EnvironmentVerificationTest extends TestCase
         $command = $this->command(new RedisStub(throws: true));
 
         $this->assertFalse($command->verifyEnvironment());
-        $this->assertStringContainsString('Redis server is not reachable', $this->output->fetch());
+        $this->assertStringContainsString('Redis server is not reachable or not running: Connection refused', $this->output->fetch());
+    }
+
+    public function test_a_ping_that_answers_wrongly_is_reported_without_a_cause(): void
+    {
+        $this->useQueueConnection('redisq', 'redis');
+
+        $command = $this->command(new RedisStub(ping: 'LOADING'));
+
+        $this->assertFalse($command->verifyEnvironment());
+        $this->assertStringContainsString('Redis server is not reachable or not running.', $this->output->fetch());
     }
 
     public function test_a_phpredis_style_true_ping_passes(): void

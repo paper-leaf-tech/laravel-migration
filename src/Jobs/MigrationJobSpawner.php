@@ -69,6 +69,15 @@ class MigrationJobSpawner
      */
     protected array $schemaMemo = [];
 
+    /**
+     * Why an inspection failed, keyed by kind then table, so the error that
+     * stops the run can say what went wrong (a permission, a bad connection)
+     * instead of only pointing at the log.
+     *
+     * @var array<string, array<string, \Throwable>>
+     */
+    protected array $schemaFailures = [];
+
     public function __construct(
         protected string $job_class,
         protected string $conn,
@@ -455,6 +464,7 @@ class MigrationJobSpawner
         } catch (\Throwable $e) {
             $this->warn("could not inspect {$kind}", $e);
 
+            $this->schemaFailures[$kind][$table] = $e;
             $schema = [];
         }
 
@@ -474,10 +484,13 @@ class MigrationJobSpawner
     {
         foreach (array_unique($this->selectableTables()) as $table) {
             if ($this->sourceColumns($table) === []) {
+                $cause = $this->schemaFailures['columns'][$table] ?? null;
+
                 throw new \InvalidArgumentException(sprintf(
-                    'Table "%s" was not found on connection "%s", has no columns, or could not be inspected (see the log).',
+                    'Table "%s" was not found on connection "%s", has no columns, or could not be inspected (see the log).%s',
                     $table,
-                    $this->conn
+                    $this->conn,
+                    $cause === null ? '' : ' Inspection failed: '.$cause->getMessage()
                 ));
             }
         }

@@ -89,6 +89,37 @@ class SourceSchemaLifecycleTest extends TestCase
         ]]);
     }
 
+    public function test_an_inspection_that_throws_puts_its_cause_in_the_error(): void
+    {
+        Schema::connection('migration')->create('USERS', function ($table) {
+            $table->integer('ID')->primary();
+        });
+
+        $this->expectException(InvalidArgumentException::class);
+        $this->expectExceptionMessage('Table "USERS" was not found on connection "migration", has no columns, or could not be inspected (see the log). Inspection failed: SQLSTATE[42000]: SELECT command denied');
+
+        new class(RecordingJob::class, 'migration', 'USERS', MigrationCommand::getTableNameExpression('USERS'), [], [], 100, true) extends MigrationJobSpawner
+        {
+            protected function sourceColumns(string $table): array
+            {
+                return $this->rememberSchema($table, 'columns', fn (): array => throw new \RuntimeException('SQLSTATE[42000]: SELECT command denied'));
+            }
+        };
+    }
+
+    public function test_a_table_that_simply_has_no_columns_keeps_the_plain_error(): void
+    {
+        try {
+            $this->spawner('USERS');
+            $this->fail('A missing table should be refused.');
+        } catch (InvalidArgumentException $e) {
+            $this->assertSame(
+                'Table "USERS" was not found on connection "migration", has no columns, or could not be inspected (see the log).',
+                $e->getMessage()
+            );
+        }
+    }
+
     public function test_a_schema_change_between_spawners_is_picked_up(): void
     {
         Schema::connection('migration')->create('USERS', function ($table) {
