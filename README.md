@@ -139,6 +139,8 @@ Chunk queries select every column of the source table (and of any joined tables)
 | `USERS` | `FNAME` | `$item->U_FNAME` |
 | `USER_COMPANY` | `NAME` | `$item->U_C_NAME` |
 
+Two selected columns must not end up with the same alias: `USERS.NAME` and `UNITS.NAME` would both be `U_NAME`, and `$item->U_NAME` would hold only one of the values. The run stops before anything is dispatched and names the colliding columns; use the table's `columns` setting (below) to select only one of each pair. On a PostgreSQL source, aliases that differ only after the 63rd byte collide too.
+
 By default every column of the source table (and of any joined table) is selected, which is wasteful on wide legacy tables — each column is read from the source and carried in every chunk job's queue payload. Restrict the select with a `columns` key in the mapping:
 
 ```php
@@ -148,7 +150,7 @@ By default every column of the source table (and of any joined table) is selecte
 ],
 ```
 
-The base table's primary key is always included. Qualify a name with its table (`'USERS.EMAIL_ADDR'`) when a join makes it ambiguous. An unknown column is reported by name before anything is dispatched.
+The base table's key (its primary key, or the unique index used in its place; see "How chunking works") is always included, and a table with neither gets nothing added. Qualify a name with its table (`'USERS.EMAIL_ADDR'`) when a join makes it ambiguous. An unknown column is reported by name before anything is dispatched.
 
 Here's how a typical `handleItem` function in a migration job might look:
 
@@ -250,14 +252,15 @@ the wrong columns silently.
 
 ## 🧩 How chunking works
 
-Each source table is split into chunk jobs by **primary key range** (keyset chunking) rather than by `LIMIT`/`OFFSET`. Every chunk query carries an explicit `ORDER BY`, so a source row lands in exactly one chunk — no duplicates, no silent omissions — and the migration avoids the `OFFSET` scan that makes deep chunks progressively slower.
+Each source table is split into chunk jobs by **primary key range** (keyset chunking) rather than by `LIMIT`/`OFFSET`. Every chunk query carries an explicit `ORDER BY` (a table that runs as one chunk job issues a single unordered query, which still reads each row once), so a source row lands in exactly one chunk — no duplicates, no silent omissions, except for the joined-table-without-a-primary-key case below — and the migration avoids the `OFFSET` scan that makes deep chunks progressively slower.
 
-Keyset chunking engages when both hold:
+Keyset chunking engages when all of these hold:
 
 - The source table has a **single-column integer primary key**. Boundary values are inlined into the chunk SQL rather than bound, so the integer restriction is what makes the query safe to build.
 - The source engine supports window functions — **MySQL 8.0+, MariaDB 10.2+, SQLite 3.25+, PostgreSQL or SQL Server**. A third-party driver not in that list falls back to offset chunking rather than risk boundary SQL it may not accept.
+- No configured join has a `type` starting with `right` or `full`. Those joins return right-side rows that match no base row, whose base key is `NULL`; a key range never matches `NULL`, so keyset chunks would skip them.
 
-Otherwise the package falls back to offset chunking with an `ORDER BY` over the primary key, which is still deterministic. A table with **no primary key at all** has nothing stable to order by, so it keeps the old unordered behaviour and logs a warning naming the table. If you migrate such a table, add a primary key to the source or accept that rows may be processed twice or skipped.
+Otherwise the package falls back to offset chunking with an `ORDER BY` over the base key followed by the primary key of each joined table, in join order, so rows that share a base key through a one-to-many join are ordered the same way by every chunk query. A joined table with no primary key adds nothing to that order and the command logs a warning: its rows that share a base key can still be processed twice or skipped. A table with **no primary key** uses its narrowest unique index whose columns are all `NOT NULL` as the key instead (the fewest columns wins, the first on a tie), and logs a warning naming the index. A PostgreSQL partial unique index is reported like a full one, so one that covers only some rows can be picked although it is not a true key. On PostgreSQL and MySQL an expression part of an index is dropped, so `UNIQUE (TENANT_ID, lower(EMAIL))` is reported as `TENANT_ID` alone and can be picked as a key it is not. A table with neither a primary key nor such an index cannot be split without rows being processed twice or skipped, so it runs as **one chunk job** and the command warns about it, in a normal run and in `--dry-run`. The one job carries the whole table. A job that collects the chunk (`handleChunk()` with `collect($items)`) or buffers rows with `$this->writer()->add()` until the chunk flushes holds every row in memory, and on MySQL PDO's default buffered queries hold the full result set client-side before rows stream, so a large table can hit `memory_limit`. On a non-SQLite destination the whole table is written in one transaction. If the job outruns the queue connection's `retry_after`, a second worker picks it up and both commit (see below), so a full second copy of the table is written, not just a failure. Add a primary key or unique index to the source table to split it.
 
 Two things worth knowing:
 

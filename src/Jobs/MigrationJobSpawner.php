@@ -38,14 +38,22 @@ class MigrationJobSpawner
     public int $jobCount = 0;
 
     /**
+     * True when the table has neither a primary key nor a non-null unique
+     * index, so it is planned as one chunk job. The command reads this to warn
+     * that a large table can run out of time or memory as one job.
+     */
+    public bool $singleChunk = false;
+
+    /**
      * The single column integer primary key used for keyset chunking, or null
      * when the table is not eligible and offset chunking is used instead.
      */
     protected ?string $keyColumn = null;
 
     /**
-     * The base table's primary key columns. Used to order the offset chunking
-     * fallback. Empty when the table has no primary key.
+     * The base table's key columns: its primary key or, failing that, its
+     * best non-null unique index. Used to order the offset chunking fallback.
+     * Empty when the table has neither, in which case it runs as one chunk.
      */
     protected array $primaryKeyColumns = [];
 
@@ -104,11 +112,16 @@ class MigrationJobSpawner
         $this->keyColumn = $this->resolveKeyColumn();
 
         $this->assertSelectedColumnsExist();
+        $this->assertAliasesAreUnique();
 
         // Here rather than when the first chunk query is shipped, so a bound
         // constraint is a command error on the offset path too, which ships
         // no SQL until handle().
         $this->assertConstraintsAreUnbound();
+
+        // Nothing stable to order or split by: one chunk job reads the whole
+        // table, so every row is processed exactly once.
+        $this->singleChunk = $this->primaryKeyColumns === [];
 
         // Keyset chunking gets its totals from the boundary query, which walks
         // the key column once and reports both the boundaries and the distinct
@@ -119,9 +132,11 @@ class MigrationJobSpawner
             $this->applyConstraints($count_query);
 
             $this->totalCount = $count_query->count();
-            $this->jobCount = $this->totalCount === 0
-                ? 0
-                : (int) ceil($this->totalCount / $this->chunk_size);
+            $this->jobCount = match (true) {
+                $this->totalCount === 0 => 0,
+                $this->singleChunk => 1,
+                default => (int) ceil($this->totalCount / $this->chunk_size),
+            };
 
             return;
         }
@@ -191,11 +206,29 @@ class MigrationJobSpawner
      *
      * Offset chunking is retained, but ordered by the primary key so that the
      * sequence of rows is stable across the separate per chunk queries. A
-     * table with no primary key at all has nothing deterministic to order by
-     * and keeps the previous behaviour, having warned in the constructor.
+     * table with no primary key and no non-null unique index has nothing
+     * deterministic to order by, so it yields one query for the whole table:
+     * no skip, no take (a take of chunk_size would silently drop the rest) and
+     * no ORDER BY.
      */
     protected function offsetChunkQueries(array $selectColumns): \Generator
     {
+        if ($this->singleChunk) {
+            if ($this->jobCount === 0) {
+                return;
+            }
+
+            $query = DB::connection($this->conn)
+                ->table($this->table_expr)
+                ->select($selectColumns);
+
+            $this->applyConstraints($query);
+
+            yield $query;
+
+            return;
+        }
+
         $orderBy = $this->getFallbackOrderBy();
 
         for ($i = 0; $i < $this->jobCount; $i++) {
@@ -390,11 +423,19 @@ class MigrationJobSpawner
 
     /**
      * Resolve the column to chunk on. Keyset chunking only engages for a
-     * single column integer primary key on an engine with window functions.
+     * single column integer primary key on an engine with window functions,
+     * and never with a right or full join: those return right-side rows that
+     * match no base row, whose base key is NULL. `key >= lower` is never true
+     * for NULL, so keyset chunks would skip them, and the boundary query
+     * would count the NULL as a key. The offset fallback reads them.
      */
     protected function resolveKeyColumn(): ?string
     {
         if (count($this->primaryKeyColumns) !== 1) {
+            return null;
+        }
+
+        if ($this->hasRightOrFullJoin()) {
             return null;
         }
 
@@ -408,6 +449,20 @@ class MigrationJobSpawner
             ->firstWhere('name', $column)['type_name'] ?? null;
 
         return in_array($type, self::INTEGER_TYPES, true) ? $column : null;
+    }
+
+    /**
+     * Whether any configured join keeps unmatched right-side rows. The type is
+     * matched on its prefix so `right outer` and `full outer` count too, and
+     * defaults to inner as applyConstraints() does.
+     */
+    protected function hasRightOrFullJoin(): bool
+    {
+        return collect($this->joins)->contains(function (array $join): bool {
+            $type = strtolower(trim($join['type'] ?? 'inner'));
+
+            return str_starts_with($type, 'right') || str_starts_with($type, 'full');
+        });
     }
 
     /**
@@ -525,20 +580,70 @@ class MigrationJobSpawner
     }
 
     /**
-     * @return array<int, string> The base table's primary key columns.
+     * The columns that identify a row of the base table: its primary key or,
+     * when it has none, its narrowest unique index whose columns are all NOT
+     * NULL. The rest of the spawner treats the result exactly as a primary key
+     * (keyset eligibility, offset ORDER BY, the projection always including it).
+     *
+     * A nullable unique index is not a key: most engines allow several NULLs
+     * in one, so it cannot order rows deterministically. Of the qualifying
+     * indexes the one with the fewest columns wins, the first returned on a tie.
+     *
+     * Known limitation: PostgreSQL reports a partial unique index like a full
+     * one, so one that only covers some rows can be picked although it is not
+     * a true key. Laravel's PostgreSQL and MySQL index readers also drop
+     * expression parts, so UNIQUE (TENANT_ID, lower(EMAIL)) is reported as
+     * the columns [TENANT_ID] and can be chosen as a key it is not.
+     *
+     * @return array<int, string> Empty when the table has no usable key.
      */
     protected function resolvePrimaryKeyColumns(): array
     {
-        $primary = collect($this->sourceIndexes($this->table))
-            ->first(fn (array $index): bool => ($index['primary'] ?? false) === true);
+        $indexes = $this->sourceIndexes($this->table);
 
-        if ($primary === null) {
-            $this->warn('has no primary key, so its chunks cannot be ordered deterministically. Rows may be processed twice or skipped');
-
-            return [];
+        // Not a key-less table: an unreadable index list would otherwise run
+        // a keyed table as one job and log that it has no primary key.
+        if (isset($this->schemaFailures['indexes'][$this->table])) {
+            throw new \InvalidArgumentException(sprintf(
+                'Table "%s" on connection "%s" could not have its indexes read (see the log). Inspection failed: %s',
+                $this->table,
+                $this->conn,
+                $this->schemaFailures['indexes'][$this->table]->getMessage()
+            ));
         }
 
-        return array_values($primary['columns']);
+        $primary = collect($indexes)
+            ->first(fn (array $index): bool => ($index['primary'] ?? false) === true);
+
+        if ($primary !== null) {
+            return array_values($primary['columns']);
+        }
+
+        $nullable = collect($this->sourceColumns($this->table))
+            ->mapWithKeys(fn (array $column): array => [$column['name'] => ($column['nullable'] ?? true) !== false]);
+
+        $unique = collect($indexes)
+            ->filter(fn (array $index): bool => ($index['unique'] ?? false) === true
+                && ($index['columns'] ?? []) !== []
+                && collect($index['columns'])->every(fn (string $column): bool => $nullable->get($column, true) === false))
+            ->values()
+            // sortBy is stable, so equal widths keep getIndexes() order.
+            ->sortBy(fn (array $index): int => count($index['columns']))
+            ->first();
+
+        if ($unique !== null) {
+            $this->warn(sprintf(
+                'has no primary key, so its chunks are ordered by unique index %s (%s)',
+                $unique['name'] ?? '(unnamed)',
+                implode(', ', $unique['columns'])
+            ));
+
+            return array_values($unique['columns']);
+        }
+
+        $this->warn('has no primary key or non-null unique index, so it runs as one chunk job: its rows cannot be split across jobs without being processed twice or skipped. Add a primary key or unique index to the source table to split it');
+
+        return [];
     }
 
     /**
@@ -614,15 +719,49 @@ class MigrationJobSpawner
         return SourceIdentifiers::for($this->conn);
     }
 
+    /**
+     * The offset fallback's ORDER BY: the base key, then each joined table's
+     * primary key in join order.
+     *
+     * With a one-to-many join, the joined rows that share a base key have no
+     * fixed order unless the joined table's key breaks the tie, so separate
+     * OFFSET queries could split them differently across a chunk boundary and
+     * repeat or drop rows. Only a joined table's primary index is used, not
+     * the unique-index fallback of the base table; one without a primary key
+     * adds nothing and is warned about. Read here, not in the constructor, so
+     * a keyset run never inspects the joined tables' indexes.
+     *
+     * Null when the base table has no key, since that run is one unordered
+     * chunk.
+     */
     protected function getFallbackOrderBy(): ?string
     {
         if ($this->primaryKeyColumns === []) {
             return null;
         }
 
-        return collect($this->primaryKeyColumns)
-            ->map(fn (string $column): string => $this->qualifyKeyColumn($column).' asc')
-            ->implode(', ');
+        $columns = collect($this->primaryKeyColumns)
+            ->map(fn (string $column): string => $this->qualifyKeyColumn($column));
+
+        foreach (array_unique(array_column($this->joins, 'table')) as $joinTable) {
+            $primary = collect($this->sourceIndexes($joinTable))
+                ->first(fn (array $index): bool => ($index['primary'] ?? false) === true);
+
+            if ($primary === null) {
+                $this->warn(sprintf(
+                    'is joined to table "%s", which has no primary key, so rows from it that share a base key are not ordered deterministically and may be processed twice or skipped',
+                    $joinTable
+                ));
+
+                continue;
+            }
+
+            foreach ($primary['columns'] as $column) {
+                $columns->push($this->qualifyColumn($joinTable, $column));
+            }
+        }
+
+        return $columns->map(fn (string $column): string => $column.' asc')->implode(', ');
     }
 
     /**
@@ -682,11 +821,108 @@ class MigrationJobSpawner
             $columns[] = new Expression(sprintf(
                 '%s as %s',
                 $identifiers->column($table, $column),
-                $identifiers->alias($identifiers->caseAlias($this->aliasPrefix($table).'_'.$column))
+                $identifiers->alias($this->columnAlias($table, $column))
             ));
         }
 
         return $columns;
+    }
+
+    /**
+     * The alias a column is selected under, before quoting. The one place it
+     * is built, so the select list and the collision check cannot drift apart.
+     */
+    protected function columnAlias(string $table, string $column): string
+    {
+        return $this->identifiers()->caseAlias($this->aliasPrefix($table).'_'.$column);
+    }
+
+    /**
+     * Refuse a select in which two columns share an alias.
+     *
+     * Aliases are only table initials plus the column name, so USERS.NAME and
+     * UNITS.NAME are both U_NAME, and the select would carry both while
+     * $item->U_NAME silently held whichever value the driver kept. PostgreSQL
+     * also truncates identifiers to 63 bytes, which makes two long aliases
+     * that differ only after that point collide the same way. Checked here, in
+     * the command, so nothing is dispatched.
+     */
+    protected function assertAliasesAreUnique(): void
+    {
+        $driver = DB::connection($this->conn)->getDriverName();
+        $groups = [];
+
+        foreach ($this->selectedColumns() as [$table, $column]) {
+            $alias = $this->columnAlias($table, $column);
+            $groups[$this->aliasComparisonKey($driver, $alias)][] = ["{$table}.{$column}", $alias];
+        }
+
+        $collisions = [];
+        $keyCollisions = [];
+        $otherCollisions = 0;
+
+        foreach ($groups as $key => $members) {
+            if (count($members) < 2) {
+                continue;
+            }
+
+            $names = array_column($members, 0);
+            $last = array_pop($names);
+            $list = ($names === [] ? '' : implode(', ', $names).' and ').$last;
+
+            $truncated = count(array_unique(array_column($members, 1))) > 1;
+
+            // The base key is selected whatever the "columns" setting says,
+            // so for these groups that setting cannot be the way out.
+            $baseKeys = array_values(array_intersect(
+                array_column($members, 0),
+                array_map(fn (string $column): string => "{$this->table}.{$column}", $this->primaryKeyColumns)
+            ));
+
+            if ($baseKeys === []) {
+                $otherCollisions++;
+            } else {
+                $keyCollisions = array_merge($keyCollisions, $baseKeys);
+            }
+
+            $collisions[] = $truncated
+                ? sprintf('%s collide after PostgreSQL truncates their aliases to 63 bytes (%s)', $list, $key)
+                : sprintf('%s as %s', $list, $key);
+        }
+
+        if ($collisions !== []) {
+            $advice = [];
+
+            if ($otherCollisions > 0) {
+                $advice[] = 'Use the table\'s "columns" setting to select only one of each pair.';
+            }
+
+            if ($keyCollisions !== []) {
+                $advice[] = sprintf(
+                    '%s %s always selected, so the "columns" setting cannot remove %s; leave the other table\'s column out of "columns" if the job does not need it, or expose it under a different name through a source view.',
+                    implode(', ', array_unique($keyCollisions)),
+                    count(array_unique($keyCollisions)) === 1 ? 'is' : 'are',
+                    count(array_unique($keyCollisions)) === 1 ? 'it' : 'them'
+                );
+            }
+
+            throw new \InvalidArgumentException(sprintf(
+                'Table "%s" selects columns that share an alias, so one value would silently overwrite the other: %s. %s',
+                $this->table,
+                implode('; ', $collisions),
+                implode(' ', $advice)
+            ));
+        }
+    }
+
+    /**
+     * What two aliases are compared by. PostgreSQL keeps only the first 63
+     * bytes of an identifier; every other driver keeps the whole alias, and
+     * compares it case-sensitively because aliases are always quoted.
+     */
+    protected function aliasComparisonKey(string $driver, string $alias): string
+    {
+        return $driver === 'pgsql' ? substr($alias, 0, 63) : $alias;
     }
 
     /**

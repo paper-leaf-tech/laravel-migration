@@ -72,8 +72,10 @@ return [
         //     // Without this every column of every table involved is read
         //     // from the source and carried in each job's queue payload,
         //     // which is wasteful on wide legacy tables. The base table's
-        //     // primary key is always included. Qualify a name with its table
-        //     // when a join would make it ambiguous.
+        //     // key (its primary key, or the unique index used in its place)
+        //     // is always included; a table with neither gets nothing added.
+        //     // Qualify a name with its table when a join would make it
+        //     // ambiguous.
         //     'columns' => [
         //         'NAME',
         //         'ACCOUNT_STATUS',
