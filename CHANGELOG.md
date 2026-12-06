@@ -2,7 +2,9 @@
 
 All notable changes to `laravel-migration` will be documented in this file
 
-## Unreleased
+## 4.0.0
+
+Chunk planning no longer processes rows twice or skips them on tables without a primary key, on one-to-many joins without a single integer key, or on right and full joins, and columns whose aliases collide are refused instead of silently overwriting each other. Read the breaking changes before upgrading if a source table has no primary key or a join selects columns from two tables with the same initials.
 
 ### Breaking changes
 
